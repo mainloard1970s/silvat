@@ -27,8 +27,8 @@ engines, and everything depends only on `core` modules. No module ever depends o
 
 ### 4. `storage:*` — platform storage access
 
-- `core:storage-api` defines the storage contracts. All APIs use content URIs and
-  provider-compatible streams (`InputStream`/`OutputStream`), never assumed filesystem paths.
+- `core:storage-api` defines provider-independent contracts over opaque `StorageUri` values and
+  suspend streaming `StorageInputStream`/`StorageOutputStream`, never raw filesystem paths.
 - `storage:saf`: Storage Access Framework implementation for user-selected documents/trees,
   including persistable URI permission handling where supported.
 - `storage:media-store`: MediaStore implementation for media collections.
@@ -76,7 +76,58 @@ engines, and everything depends only on `core` modules. No module ever depends o
 - Structured concurrency: work is scoped to ViewModel/lifecycle or WorkManager lifecycles.
 - All file processing is streaming and cancellation-safe; partial outputs are cleaned up or
   journaled for recovery.
-- Errors are explicit (sealed result types), never silent defaults.
+- Storage failures use the typed `StorageException` hierarchy; coroutine cancellation remains a
+  `CancellationException` and is never wrapped as an ambiguous storage failure.
+
+## Phase 2A storage contracts
+
+### Identity and metadata
+
+- `FileHandle` contains `sourceId`, opaque `uri`, `providerId`, nullable `documentId` and
+  `volumeId`, and `isDirectory`. It contains no Android type and no raw filesystem path.
+- `identityKey` scopes identity by provider, source, and volume, preferring `documentId` over the
+  URI fallback. A URI alone is never a global database key.
+- `FileMetadata` keeps unknown display name, MIME type, size, and timestamps as `null`.
+  `isDirectory` and `providerId` are derived from the handle so they cannot disagree with identity.
+- `FileCapabilities` distinguishes `SUPPORTED`, `TEMPORARILY_UNAVAILABLE`, `UNSUPPORTED`, and
+  `UNKNOWN` for read, write, rename, and delete. `SUPPORTED` does not guarantee permission or I/O
+  success.
+
+### Provider contract and capabilities
+
+- `StorageProvider` provides metadata queries, paginated `Flow<DirectoryPage>` listing with opaque
+  resume tokens, streaming reads, and accessibility checks.
+- Write, create, rename, and delete have default typed `UnsupportedOperation` failures. Providers
+  override only operations they support and declare them in `supportedOperations`.
+- `ProviderOperation` describes provider-level support; `FileCapabilities` describes item-level
+  support. They are intentionally separate.
+
+### Errors and access
+
+- `StorageException` covers not found, permission denied/revoked, unsupported operation, already
+  exists, invalid handle, insufficient space, read/write failure, provider unavailable,
+  operation cancelled, and unknown failure. Diagnostic causes are preserved where safe.
+- `AccessRequirement` lets providers describe permission, URI reauthorization, or other user
+  action without Android types. SAF persistable-permission implementation remains in `storage:saf`.
+- Core contracts do not expose `Context`, `ContentResolver`, `Cursor`, or `DocumentFile`.
+
+### Streaming lifecycle
+
+- The caller owns every opened stream and closes it deterministically, normally with `use`.
+  `read`/`write`/`flush` are suspending; provider implementations must move blocking I/O off the
+  main thread and propagate coroutine cancellation.
+- `close` flushes and releases resources but is not an atomic-commit guarantee. Failed, cancelled,
+  or abandoned writes may leave partial content; callers must re-query metadata rather than assume
+  rollback. Public APIs never require whole-file byte arrays.
+
+### Fake provider testing
+
+- The test sources of `core:storage-api` contain `InMemoryStorageProvider`, an in-memory,
+  test-only provider with create, list, metadata, read/write, capability, permission, missing-file,
+  unsupported-operation, write-failure, provider-unavailable, and cancellation controls.
+- Unit tests verify real behavior: identity stability, unknown metadata, chunked streaming,
+  pagination/resume, capability enforcement, typed error mapping, preserved write causes,
+  unsupported default operations, and cancellation propagation.
 
 ## Dependency injection
 

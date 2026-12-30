@@ -8,10 +8,10 @@ All modules apply the shared configuration in `gradle/shared/android-config.grad
 | --- | --- | --- | --- |
 | `app` | `com.nexus.app` | Entry point, theme, composition root | Implemented (placeholder UI) |
 | `core:common` | `com.nexus.core.common` | Shared pure-Kotlin utilities | Empty skeleton |
-| `core:models` | `com.nexus.core.models` | Domain models | Empty skeleton |
+| `core:models` | `com.nexus.core.models` | File identity, metadata, and capability models | Implemented (pure Kotlin + unit tests) |
 | `core:security` | `com.nexus.core.security` | Security/crypto helpers | Empty skeleton |
 | `core:permissions` | `com.nexus.core.permissions` | Permission contracts and helpers | Empty skeleton |
-| `core:storage-api` | `com.nexus.core.storageapi` | Storage access contracts (URI/stream based) | Empty skeleton |
+| `core:storage-api` | `com.nexus.core.storageapi` | Provider contracts, streaming, errors, and fake provider tests | Implemented (contracts + unit tests) |
 | `data:database` | `com.nexus.data.database` | Room database and operation journal | Empty skeleton |
 | `data:repositories` | `com.nexus.data.repositories` | Repository implementations | Empty skeleton |
 | `storage:saf` | `com.nexus.storage.saf` | SAF storage provider | Empty skeleton |
@@ -29,10 +29,10 @@ All modules apply the shared configuration in `gradle/shared/android-config.grad
 
 ## Current Gradle dependencies
 
-Only two project dependencies are wired, matching the implemented code:
-
 - `app` → `features:dashboard`
-- Compose/AndroidX dependencies in `app` and `features:dashboard` only
+- `core:storage-api` → `core:models` and `kotlinx-coroutines-core`
+- JUnit is test-only in `core:models` and `core:storage-api`
+- Compose/AndroidX dependencies remain in `app` and `features:dashboard`
 
 All other modules intentionally have no inter-module dependencies yet. Dependencies are added
 with implementation work, following the rules in [ARCHITECTURE.md](ARCHITECTURE.md).
