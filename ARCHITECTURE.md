@@ -31,7 +31,8 @@ engines, and everything depends only on `core` modules. No module ever depends o
   suspend streaming `StorageInputStream`/`StorageOutputStream`, never raw filesystem paths.
 - `storage:saf`: implemented SAF provider using `ContentResolver` and `DocumentsContract` for
   user-selected document trees and individual documents, including explicit grant lifecycle.
-- `storage:media-store`: MediaStore implementation for media collections.
+- `storage:media-store`: implemented MediaStore provider for images, video, audio, and supported
+  Downloads collections, with API-aware permissions and pending-item writes.
 - `storage:*` modules implement `core:storage-api` contracts and depend only on `core` modules.
 
 ### 5. `engines:*` — pure processing logic
@@ -208,6 +209,99 @@ engines, and everything depends only on `core` modules. No module ever depends o
   real device/provider behavior remain unverified. No emulator or real third-party document provider
   was available. High-level `DocumentsContract` helpers can collapse some failures to `null`/`false`;
   these are mapped explicitly to typed errors.
+
+## MediaStore provider
+
+### Collections, sources, and identity
+
+- `MediaStoreStorageProvider` supports images, video, audio, and Downloads where the platform
+  exposes them. Downloads requires API 29+; it is not exposed on older APIs and is not assumed to
+  be readable with granular media permissions on API 33+.
+- A source registration binds a collection and, on API 29+, a real MediaStore volume. The provider
+  chooses the primary volume or the sole available volume when possible; callers must supply a
+  volume ID when multiple non-primary volumes are present. API 26–28 handles use `volumeId = null`.
+- Source IDs use a versioned, length-prefixed hash of collection and volume. Numeric MediaStore IDs
+  are interpreted only within that source; they are not global identities. Item handles use
+  `providerId = media-store`, a canonical collection/item content URI, and no filesystem path.
+- Source registrations are process-local. After process recreation, callers must register the
+  collection and volume again before resolving persisted handles; Android runtime permission state
+  is still checked independently.
+- MediaStore collections are flat. Collection roots represent directories; individual media items
+  are files. Directory creation is unsupported.
+
+### Permissions and selected access
+
+- API 26–28 reads use `READ_EXTERNAL_STORAGE`; creates and existing-item mutations use
+  `WRITE_EXTERNAL_STORAGE` when required.
+- API 29 reads use `READ_EXTERNAL_STORAGE`. New app-owned items use the API 29 pending-item workflow;
+  existing-item mutation authorization follows the legacy permission model because write/delete
+  consent requests require API 30.
+- API 30–32 reads use `READ_EXTERNAL_STORAGE`. New app-owned items may be inserted without a runtime
+  permission; existing-item writes use `MediaStore.createWriteRequest`, and deletes use
+  `MediaStore.createDeleteRequest` when the platform requires consent.
+- API 33+ images, video, and audio use their respective `READ_MEDIA_*` permissions. One collection's
+  grant never implies another collection's access. API 34 selected visual access is represented as
+  `SELECTED_ONLY`; listing can only consume rows exposed by MediaStore for the user's selection and
+  must not be interpreted as access to the entire collection. Audio is not included in selected
+  visual access. Downloads on API 33+ is reported unsupported rather than requesting broad storage
+  access.
+- Permission state is rechecked for operations and between pages. Revocation remains distinct from
+  an initial denial until a new grant is observed; access narrowing during pagination is rejected,
+  while permission expansion is allowed. The provider does not request permissions automatically;
+  callers use the explicit state and `AccessRequirement` to request only the permission required for
+  the feature.
+- `MANAGE_EXTERNAL_STORAGE` is never requested. No permission bypass or automatic deletion fallback
+  is implemented.
+
+### Metadata, capabilities, and pagination
+
+- Item metadata maps `_ID`, `DISPLAY_NAME`, `MIME_TYPE`, `SIZE`, `DATE_MODIFIED`, and `DATE_ADDED`.
+  Date columns are converted from seconds to epoch milliseconds. Missing, blank, negative, or
+  invalid values remain unknown. Pending state is internal and pending rows are excluded from
+  public listings. On API 29+, unknown pending state fails closed for reads and mutations rather
+  than being treated as published content.
+- Read capability is supported after read authorization succeeds. MediaStore does not expose
+  reliable per-item write/rename/delete flags, so those capabilities remain `UNKNOWN`; operations
+  perform their own authorization instead of inferring support from extensions.
+- Listing uses `_ID ASC` and a bounded cursor strategy. One cursor is reused within a collected
+  flow; each new resume flow re-queries and positions at an offset. Only emitted rows are converted,
+  and page lists are bounded by `pageSize`, but a provider cursor may buffer the full result.
+- MediaStore does not offer a universal limit/offset query API. Resume tokens therefore use an
+  authenticated offset rather than invented provider-side paging. Tokens use HMAC-SHA-256 with a
+  separate app-private Keystore key and bind source and collection/volume identity without exposing
+  raw media URIs or numeric IDs. They are authenticated, not encrypted, and have no time expiration.
+- There is no snapshot consistency guarantee. Insertions, deletions, renames, or permission changes
+  between pages can cause duplicates, skips, or a typed reauthorization failure. Stale offsets yield
+  an empty page.
+
+### Streaming, pending writes, and consent
+
+- Reads and writes use streaming `ContentResolver` APIs through the MediaStore backend. Streams use
+  suspending close, IO dispatchers, `NonCancellable` cleanup, deterministic cursor/descriptor
+  handling, and typed errors. `WriteMode.REPLACE` maps to `w`; `APPEND` maps to `wa`.
+- On API 29+, `createFile` inserts an app-owned item with `IS_PENDING=1` and verifies that it remains
+  pending before returning a writable handle. Closing a successful write flushes/closes the stream,
+  clears `IS_PENDING`, and verifies publication. Failed or cancelled writes and failed create
+  verification clean up only items still known to be pending; cleanup failures are preserved as
+  suppressed causes. An item that may already have been published is not deleted automatically.
+- Existing-item replacement or append requires the applicable mutation authorization. API 30+
+  write/delete consent intents are exposed through `requestConsent`; a non-null intent causes a
+  typed `PermissionDenied` with `AccessRequirement.CompleteUserAction`, and the caller must approve
+  and retry. API 29 and older use the legacy storage-permission model. No atomicity is promised for
+  direct existing-item writes.
+- Rename updates display metadata and verifies the result. Delete verifies removal where practical.
+  Pending items owned by another writer are not readable, renamed, or deleted implicitly.
+
+### SAF versus MediaStore and testing limitations
+
+- SAF remains the provider for user-selected document trees and arbitrary documents. MediaStore is
+  for indexed media collections and is not a replacement for SAF or a scanner. The implementations
+  are independent and share only core contracts/models.
+- MediaStore tests use Robolectric and an in-memory backend with real cursors and streams. They
+  simulate API-level behavior, collection separation, pagination, pending publication, cleanup, and
+  consent; they do not prove compatibility with real MediaStore providers or device manufacturers.
+  Robolectric does not provide `AndroidKeyStore`, and no emulator/real-device verification was
+  available.
 
 ## Dependency injection
 
