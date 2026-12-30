@@ -5,9 +5,13 @@ import com.nexus.core.storageapi.ProviderOperation
 import com.nexus.core.storageapi.StorageException
 import com.nexus.core.storageapi.StorageInputStream
 import com.nexus.core.storageapi.StorageOutputStream
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.InputStream
 import java.io.OutputStream
@@ -18,6 +22,10 @@ internal class SafStorageInputStream(
     private val delegate: InputStream,
 ) : StorageInputStream {
     private val closed = AtomicBoolean(false)
+    private val closeMutex = Mutex()
+
+    @Volatile
+    private var closeFailure: Throwable? = null
 
     override suspend fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         requireRegion(buffer, offset, length)
@@ -33,12 +41,25 @@ internal class SafStorageInputStream(
         }
     }
 
-    override fun close() {
-        if (closed.getAndSet(true)) return
-        try {
-            delegate.close()
-        } catch (error: Throwable) {
-            throw mapSafError(error, handle, ProviderOperation.READ)
+    override suspend fun close() {
+        withContext(Dispatchers.IO + NonCancellable) {
+            closeMutex.withLock {
+                if (closed.get()) {
+                    closeFailure?.let { throw it }
+                    return@withLock
+                }
+                closed.set(true)
+                try {
+                    delegate.close()
+                } catch (error: CancellationException) {
+                    closeFailure = error
+                    throw error
+                } catch (error: Throwable) {
+                    val failure = mapSafError(error, handle, ProviderOperation.READ)
+                    closeFailure = failure
+                    throw failure
+                }
+            }
         }
     }
 
@@ -52,6 +73,10 @@ internal class SafStorageOutputStream(
     private val delegate: OutputStream,
 ) : StorageOutputStream {
     private val closed = AtomicBoolean(false)
+    private val closeMutex = Mutex()
+
+    @Volatile
+    private var closeFailure: Throwable? = null
 
     override suspend fun write(buffer: ByteArray, offset: Int, length: Int) {
         requireRegion(buffer, offset, length)
@@ -69,26 +94,49 @@ internal class SafStorageOutputStream(
         ensureOpen()
         withSafErrors(handle, ProviderOperation.WRITE) {
             withContext(Dispatchers.IO) {
+                currentCoroutineContext().ensureActive()
                 delegate.flush()
                 currentCoroutineContext().ensureActive()
             }
         }
     }
 
-    override fun close() {
-        if (closed.getAndSet(true)) return
-        var failure: Throwable? = null
-        try {
-            delegate.flush()
-        } catch (error: Throwable) {
-            failure = error
+    override suspend fun close() {
+        withContext(Dispatchers.IO + NonCancellable) {
+            closeMutex.withLock {
+                if (closed.get()) {
+                    closeFailure?.let { throw it }
+                    return@withLock
+                }
+                closed.set(true)
+                val failures = mutableListOf<Throwable>()
+                try {
+                    delegate.flush()
+                } catch (error: Throwable) {
+                    failures += error
+                }
+                try {
+                    delegate.close()
+                } catch (error: Throwable) {
+                    failures += error
+                }
+
+                val primary = failures.filterIsInstance<CancellationException>().firstOrNull()
+                    ?: failures.firstOrNull()
+                if (primary != null) {
+                    failures.forEach { failure ->
+                        if (failure !== primary) primary.addSuppressed(failure)
+                    }
+                    val mapped = if (primary is CancellationException) {
+                        primary
+                    } else {
+                        mapSafError(primary, handle, ProviderOperation.WRITE)
+                    }
+                    closeFailure = mapped
+                    throw mapped
+                }
+            }
         }
-        try {
-            delegate.close()
-        } catch (error: Throwable) {
-            if (failure == null) failure = error else failure.addSuppressed(error)
-        }
-        if (failure != null) throw mapSafError(failure, handle, ProviderOperation.WRITE)
     }
 
     private fun ensureOpen() {

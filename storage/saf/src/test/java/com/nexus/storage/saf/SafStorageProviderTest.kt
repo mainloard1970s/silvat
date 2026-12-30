@@ -10,9 +10,12 @@ import android.provider.DocumentsContract
 import com.nexus.core.models.CapabilityState
 import com.nexus.core.models.FileHandle
 import com.nexus.core.models.StorageUri
+import com.nexus.core.storageapi.AccessRequirement
 import com.nexus.core.storageapi.ProviderOperation
 import com.nexus.core.storageapi.StorageException
 import com.nexus.core.storageapi.WriteMode
+import com.nexus.core.storageapi.use
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -55,7 +58,11 @@ class SafStorageProviderTest {
             },
         )
         permissions = SafPermissionManager(context)
-        provider = SafStorageProvider(context, permissions)
+        provider = SafStorageProvider(
+            context,
+            permissions,
+            SafResumeToken(FakeResumeTokenKeyProvider()),
+        )
         treeUri = DocumentsContract.buildTreeDocumentUri(authority, "root")
     }
 
@@ -107,7 +114,15 @@ class SafStorageProviderTest {
 
         val renamed = runBlocking { provider.rename(file, "new.txt") }
         assertNotEquals(file.documentId, renamed.documentId)
+        assertNotEquals(file.identityKey, renamed.identityKey)
+        assertEquals(
+            DocumentsContract.buildDocumentUriUsingTree(treeUri, renamed.documentId!!).toString(),
+            renamed.uri.value,
+        )
         assertEquals("new.txt", runBlocking { provider.queryMetadata(renamed).displayName })
+        assertThrows(StorageException.NotFound::class.java) {
+            runBlocking { provider.queryMetadata(file) }
+        }
 
         runBlocking { provider.delete(renamed) }
         assertThrows(StorageException.NotFound::class.java) {
@@ -178,6 +193,150 @@ class SafStorageProviderTest {
             DocumentsContract.buildDocumentUriUsingTree(treeUri, fileId).toString(),
             metadata.handle.uri.value,
         )
+    }
+
+    @Test
+    fun largeDirectoryUsesOneCursorAndBoundedPages() {
+        val root = registerTree()
+        repeat(120) { index ->
+            documents.addFile("root", "file-%03d.txt".format(index))
+        }
+
+        val pages = runBlocking { provider.listDirectory(root, pageSize = 17).toList() }
+        val items = pages.flatMap { it.items }
+
+        assertEquals(120, items.size)
+        assertEquals(120, items.map { it.handle.documentId }.distinct().size)
+        assertTrue(pages.all { it.items.size <= 17 })
+        assertEquals(1, documents.childQueryCount)
+    }
+
+    @Test
+    fun insertedEntryBeforeOffsetCanDuplicateOnResume() {
+        val root = registerTree()
+        documents.addFile("root", "a.txt")
+        documents.addFile("root", "b.txt")
+        documents.addFile("root", "c.txt")
+        val firstPage = runBlocking { provider.listDirectory(root, pageSize = 2).first() }
+
+        documents.addFile("root", "aa.txt")
+        val resumed = runBlocking {
+            provider.listDirectory(root, pageSize = 2, pageToken = firstPage.nextPageToken).toList()
+        }
+
+        assertEquals(listOf("b.txt", "c.txt"), resumed.single().items.map { it.displayName })
+    }
+
+    @Test
+    fun deletedEntryBeforeOffsetCanSkipOnResume() {
+        val root = registerTree()
+        val ids = listOf("a.txt", "b.txt", "c.txt", "d.txt").map { documents.addFile("root", it) }
+        val firstPage = runBlocking { provider.listDirectory(root, pageSize = 2).first() }
+
+        documents.deleteDocument(ids.first())
+        val resumed = runBlocking {
+            provider.listDirectory(root, pageSize = 2, pageToken = firstPage.nextPageToken).toList()
+        }
+
+        assertEquals(listOf("d.txt"), resumed.single().items.map { it.displayName })
+    }
+
+    @Test
+    fun staleOffsetReturnsAnEmptyPage() {
+        val root = registerTree()
+        val ids = listOf("a.txt", "b.txt").map { documents.addFile("root", it) }
+        val firstPage = runBlocking { provider.listDirectory(root, pageSize = 1).first() }
+        ids.forEach { documents.deleteDocument(it) }
+
+        val resumed = runBlocking {
+            provider.listDirectory(root, pageSize = 1, pageToken = firstPage.nextPageToken).toList()
+        }
+
+        assertTrue(resumed.single().items.isEmpty())
+    }
+
+    @Test
+    fun renamedEntryIsReevaluatedOnResume() {
+        val root = registerTree()
+        val ids = listOf("a.txt", "b.txt", "c.txt", "d.txt").map { documents.addFile("root", it) }
+        val firstPage = runBlocking { provider.listDirectory(root, pageSize = 2).first() }
+
+        documents.renameDocument(ids[1], "z.txt")
+        val resumed = runBlocking {
+            provider.listDirectory(root, pageSize = 2, pageToken = firstPage.nextPageToken).toList()
+        }
+
+        assertEquals(listOf("d.txt", "z.txt"), resumed.single().items.map { it.displayName })
+        assertEquals(ids[1], resumed.single().items[1].handle.documentId)
+    }
+
+    @Test
+    fun repeatedResumeRequestsRequeryAndReturnCurrentRows() {
+        val root = registerTree()
+        documents.addFile("root", "a.txt")
+        documents.addFile("root", "b.txt")
+        documents.addFile("root", "c.txt")
+        val firstPage = runBlocking { provider.listDirectory(root, pageSize = 2).first() }
+        val queriesBeforeResume = documents.childQueryCount
+
+        val firstResume = runBlocking {
+            provider.listDirectory(root, pageSize = 2, pageToken = firstPage.nextPageToken).toList()
+        }
+        val secondResume = runBlocking {
+            provider.listDirectory(root, pageSize = 2, pageToken = firstPage.nextPageToken).toList()
+        }
+
+        assertEquals(
+            firstResume.map { page -> page.items.map { it.displayName } },
+            secondResume.map { page -> page.items.map { it.displayName } },
+        )
+        assertEquals(queriesBeforeResume + 2, documents.childQueryCount)
+    }
+
+    @Test
+    fun resumeTokenIsBoundToItsDirectory() {
+        val root = registerTree()
+        documents.addFile("root", "a.txt")
+        documents.addFile("root", "b.txt")
+        documents.addFile("root", "c.txt")
+        val firstPage = runBlocking { provider.listDirectory(root, pageSize = 2).first() }
+        val otherDirectory = runBlocking { provider.createDirectory(root, "other") }
+
+        assertThrows(StorageException.InvalidHandle::class.java) {
+            runBlocking {
+                provider.listDirectory(
+                    otherDirectory,
+                    pageSize = 2,
+                    pageToken = firstPage.nextPageToken,
+                ).toList()
+            }
+        }
+    }
+
+    @Test
+    fun individualDocumentRenameChangingIdRequiresReauthorization() {
+        val fileId = documents.addFile("root", "single.txt")
+        val fileUri = DocumentsContract.buildDocumentUri(authority, fileId)
+        val registration = runBlocking {
+            permissions.registerDocumentResult(
+                Activity.RESULT_OK,
+                Intent().setData(fileUri).addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                ),
+            )
+        }
+        val fileHandle = runBlocking { provider.rootHandle(registration.sourceId) }
+        documents.renameReturnsNewId = true
+
+        val error = assertThrows(StorageException.PermissionDenied::class.java) {
+            runBlocking { provider.rename(fileHandle, "new.txt") }
+        }
+        val requirement = error.requirement as AccessRequirement.ReauthorizeUri
+        assertEquals(
+            StorageUri(DocumentsContract.buildDocumentUri(authority, "renamed-$fileId").toString()),
+            requirement.uri,
+        )
+        assertEquals(SafSourceKind.DOCUMENT, permissions.registration(registration.sourceId)?.kind)
     }
 
     @Test

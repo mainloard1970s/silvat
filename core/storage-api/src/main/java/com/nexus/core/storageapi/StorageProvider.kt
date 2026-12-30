@@ -34,7 +34,8 @@ interface StorageProvider {
 
     /**
      * Streams directory pages in order. Pass [pageToken] and [DirectoryPage.nextPageToken] to
-     * resume an earlier listing; tokens are opaque and valid only for the same provider/source.
+     * resume an earlier listing; tokens are opaque and valid only for the same provider, source,
+     * directory, and provider authentication key.
      */
     fun listDirectory(
         directory: FileHandle,

@@ -11,10 +11,10 @@ All modules apply the shared configuration in `gradle/shared/android-config.grad
 | `core:models` | `com.nexus.core.models` | File identity, metadata, and capability models | Implemented (pure Kotlin + unit tests) |
 | `core:security` | `com.nexus.core.security` | Security/crypto helpers | Empty skeleton |
 | `core:permissions` | `com.nexus.core.permissions` | Permission contracts and helpers | Empty skeleton |
-| `core:storage-api` | `com.nexus.core.storageapi` | Provider contracts, streaming, errors, and fake provider tests | Implemented (contracts + unit tests) |
+| `core:storage-api` | `com.nexus.core.storageapi` | Provider contracts, suspending streams, errors, and fake provider tests | Implemented (contracts + unit tests) |
 | `data:database` | `com.nexus.data.database` | Room database and operation journal | Empty skeleton |
 | `data:repositories` | `com.nexus.data.repositories` | Repository implementations | Empty skeleton |
-| `storage:saf` | `com.nexus.storage.saf` | SAF provider, grant lifecycle, and Robolectric tests | Implemented |
+| `storage:saf` | `com.nexus.storage.saf` | SAF provider, grant lifecycle, authenticated resume tokens, and Robolectric tests | Implemented |
 | `storage:media-store` | `com.nexus.storage.mediastore` | MediaStore provider | Empty skeleton |
 | `engines:scanner` | `com.nexus.engines.scanner` | File indexing and metadata scan | Empty skeleton |
 | `engines:hashing` | `com.nexus.engines.hashing` | Streaming content signatures | Empty skeleton |

@@ -28,6 +28,8 @@ class TestDocumentsProvider : DocumentsProvider() {
     var exposeCapabilityFlags = true
     var renameReturnsNewId = false
     var returnNullStream = false
+    var childQueryCount = 0
+        private set
 
     override fun onCreate(): Boolean {
         val rootFile = File(requireNotNull(context).cacheDir, "root").apply { mkdirs() }
@@ -71,6 +73,7 @@ class TestDocumentsProvider : DocumentsProvider() {
         projection: Array<out String>?,
         sortOrder: String?,
     ): MatrixCursor {
+        childQueryCount++
         val parent = nodes[parentDocumentId] ?: throw FileNotFoundException(parentDocumentId)
         if (!parent.directory) throw FileNotFoundException(parentDocumentId)
         val cursor = MatrixCursor(projection ?: DEFAULT_PROJECTION)

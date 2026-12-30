@@ -360,7 +360,7 @@ class InMemoryStorageProvider(
             return count
         }
 
-        override fun close() {
+        override suspend fun close() {
             closed = true
         }
 
@@ -402,7 +402,7 @@ class InMemoryStorageProvider(
             }
         }
 
-        override fun close() {
+        override suspend fun close() {
             if (closed) return
             if (!failed) {
                 val bytes = buffer.toByteArray()

@@ -6,6 +6,8 @@ package com.nexus.core.models
  * A URI is not assumed to be globally unique. Identity is therefore scoped by [providerId]
  * and [sourceId], with [documentId] preferred when the provider exposes it. [volumeId] is
  * included in [identityKey] when present so equal URIs on different volumes do not collapse.
+ * The versioned identity key uses length-prefixed fields so delimiter characters cannot create
+ * ambiguous identities. A document ID keeps identity stable when only the URI changes.
  */
 data class FileHandle(
     val sourceId: String,
@@ -24,21 +26,23 @@ data class FileHandle(
 
     val identityKey: String
         get() = buildString {
-            append(providerId)
-            append('|')
-            append(sourceId)
-            append('|')
-            if (volumeId != null) {
-                append("volume:")
-                append(volumeId)
-                append('|')
-            }
+            append("v2")
+            appendIdentityField("provider", providerId)
+            appendIdentityField("source", sourceId)
+            volumeId?.let { appendIdentityField("volume", it) }
             if (documentId != null) {
-                append("document:")
-                append(documentId)
+                appendIdentityField("document", documentId)
             } else {
-                append("uri:")
-                append(uri.value)
+                appendIdentityField("uri", uri.value)
             }
         }
+}
+
+private fun StringBuilder.appendIdentityField(label: String, value: String) {
+    append('|')
+    append(label)
+    append(':')
+    append(value.toByteArray(Charsets.UTF_8).size)
+    append(':')
+    append(value)
 }

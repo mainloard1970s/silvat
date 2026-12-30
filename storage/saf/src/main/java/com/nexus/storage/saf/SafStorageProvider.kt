@@ -40,6 +40,15 @@ class SafStorageProvider(
     private val resolver = context.applicationContext.contentResolver
     private val mapper = permissions.uriMapper
     private val cursorMapper = SafCursorMapper()
+    private var resumeTokens: SafResumeToken = SafResumeToken(SafAndroidResumeTokenKeyProvider())
+
+    internal constructor(
+        context: Context,
+        permissions: SafPermissionManager,
+        resumeTokens: SafResumeToken,
+    ) : this(context, permissions) {
+        this.resumeTokens = resumeTokens
+    }
 
     suspend fun rootHandle(sourceId: String): FileHandle = withSafErrors(
         null,
@@ -94,7 +103,7 @@ class SafStorageProvider(
                     AccessRequirement.ReauthorizeUri(resolved.registration.selectedUri),
                 )
             }
-            val offset = SafResumeToken.decode(
+            val offset = resumeTokens.decode(
                 pageToken,
                 resolved.registration.sourceId,
                 resolved.reference.documentId,
@@ -103,10 +112,9 @@ class SafStorageProvider(
                 resolved.identity,
                 resolved.reference.documentId,
             )
-            val rows = withContext(Dispatchers.IO) {
+            val rows = openSafResource {
                 resolver.query(childrenUri, DOCUMENT_PROJECTION, Bundle(), null)
-                    ?: throw StorageException.ProviderUnavailable(SAF_PROVIDER_ID, directory)
-            }
+            } ?: throw StorageException.ProviderUnavailable(SAF_PROVIDER_ID, directory)
             try {
                 val count = withContext(Dispatchers.IO) { rows.count }
                 if (offset >= count) {
@@ -154,7 +162,7 @@ class SafStorageProvider(
                             items
                         }
                         val nextToken = if (current < count) {
-                            SafResumeToken.encode(
+                            resumeTokens.encode(
                                 resolved.registration.sourceId,
                                 resolved.reference.documentId,
                                 current,
@@ -177,7 +185,7 @@ class SafStorageProvider(
             val snapshot = querySnapshot(resolved.reference.uri, handle)
             val isDirectory = snapshot.isDirectory ?: handle.isDirectory
             if (isDirectory) throw StorageException.InvalidHandle(handle, "Cannot read a directory")
-            val input = withContext(Dispatchers.IO) {
+            val input = openSafResource {
                 resolver.openInputStream(resolved.reference.uri)
             } ?: throw StorageException.ReadFailure(
                 handle,
@@ -194,7 +202,7 @@ class SafStorageProvider(
             val isDirectory = snapshot.isDirectory ?: handle.isDirectory
             if (isDirectory) throw StorageException.InvalidHandle(handle, "Cannot write a directory")
             ensureCapability(snapshot, ProviderOperation.WRITE, handle)
-            val output = withContext(Dispatchers.IO) {
+            val output = openSafResource {
                 resolver.openOutputStream(resolved.reference.uri, mode.toSafMode())
             } ?: throw StorageException.WriteFailure(
                 handle,
@@ -239,7 +247,20 @@ class SafStorageProvider(
             val reference = normalizeReference(resolved, mapper.inspectDocument(newUri))
             val isDirectory = snapshot.isDirectory ?: handle.isDirectory
             val provisional = handleFor(resolved.registration, reference, isDirectory)
-            val verified = resolveHandle(provisional, null, ProviderOperation.RENAME)
+            val verified = try {
+                resolveHandle(provisional, null, ProviderOperation.RENAME)
+            } catch (error: StorageException.PermissionDenied) {
+                if (resolved.registration.kind == SafSourceKind.DOCUMENT &&
+                    reference.documentId != resolved.identity.documentId
+                ) {
+                    throw StorageException.PermissionDenied(
+                        provisional,
+                        AccessRequirement.ReauthorizeUri(provisional.uri),
+                        IOException("Rename returned a new document ID; reauthorize the new document URI"),
+                    )
+                }
+                throw error
+            }
             querySnapshot(verified.reference.uri, provisional)
             handleFor(verified.registration, verified.reference, isDirectory)
         }
@@ -411,7 +432,9 @@ class SafStorageProvider(
         nullCursorAsNotFound: Boolean = false,
     ): SafDocumentSnapshot = withContext(Dispatchers.IO) {
         try {
-            val cursor = resolver.query(uri, DOCUMENT_PROJECTION, Bundle(), null)
+            val cursor = openSafResource {
+                resolver.query(uri, DOCUMENT_PROJECTION, Bundle(), null)
+            }
             if (cursor == null) {
                 if (nullCursorAsNotFound) throw notFound(handle)
                 throw StorageException.ProviderUnavailable(SAF_PROVIDER_ID, handle)

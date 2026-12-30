@@ -42,11 +42,24 @@ class FileHandleTest {
     @Test
     fun uriFallbackAndDirectoryKindAreRepresented() {
         val withoutDocument = handle(documentId = null, uri = "content://documents/fallback")
-        assertTrue(withoutDocument.identityKey.contains("uri:content://documents/fallback"))
+        assertTrue(withoutDocument.identityKey.contains("uri:"))
+        assertTrue(withoutDocument.identityKey.contains("content://documents/fallback"))
 
         val directory = handle(isDirectory = true)
         assertTrue(directory.isDirectory)
         assertNotEquals(handle(), directory)
+    }
+
+    @Test
+    fun identityFieldsCannotCollideThroughDelimiters() {
+        assertNotEquals(
+            handle(providerId = "a|b", sourceId = "c").identityKey,
+            handle(providerId = "a", sourceId = "b|c").identityKey,
+        )
+        assertNotEquals(
+            handle(volumeId = "x|document:y", documentId = "z").identityKey,
+            handle(volumeId = "x", documentId = "y|document:z").identityKey,
+        )
     }
 
     @Test(expected = IllegalArgumentException::class)

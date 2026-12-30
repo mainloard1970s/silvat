@@ -11,6 +11,11 @@ internal object SafErrorMapper {
     fun map(throwable: Throwable, handle: FileHandle?, operation: ProviderOperation): StorageException {
         if (throwable is StorageException) return throwable
         return when (throwable) {
+            is SafResumeTokenKeyException -> StorageException.ProviderUnavailable(
+                SAF_PROVIDER_ID,
+                handle,
+                throwable,
+            )
             is SecurityException -> StorageException.PermissionDenied(
                 handle,
                 AccessRequirement.GrantPermission,

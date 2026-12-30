@@ -43,6 +43,16 @@ class SafErrorMapperTest {
     }
 
     @Test
+    fun tokenKeyFailuresAreProviderUnavailable() {
+        val failure = SafResumeTokenKeyException(IOException("key unavailable"))
+
+        val mapped = SafErrorMapper.map(failure, handle, ProviderOperation.LIST_DIRECTORY)
+
+        assertTrue(mapped is StorageException.ProviderUnavailable)
+        assertSame(failure, mapped.cause)
+    }
+
+    @Test
     fun invalidUriAndUnknownFailuresAreNotMisclassified() {
         val invalid = IllegalArgumentException("bad URI")
         val mapped = SafErrorMapper.map(invalid, handle, ProviderOperation.QUERY_METADATA)

@@ -13,6 +13,18 @@ internal object SafHashes {
 
 internal object SafSourceIds {
     fun create(identity: SafSourceIdentity): String = SafHashes.sha256(
-        "${identity.kind}|${identity.authority}|${identity.documentId}",
+        buildString {
+            append("v2")
+            appendField(identity.kind.name)
+            appendField(identity.authority)
+            appendField(identity.documentId)
+        },
     )
+
+    private fun StringBuilder.appendField(value: String) {
+        append('|')
+        append(value.toByteArray(Charsets.UTF_8).size)
+        append(':')
+        append(value)
+    }
 }

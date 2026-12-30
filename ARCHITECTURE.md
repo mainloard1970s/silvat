@@ -88,7 +88,10 @@ engines, and everything depends only on `core` modules. No module ever depends o
 - `FileHandle` contains `sourceId`, opaque `uri`, `providerId`, nullable `documentId` and
   `volumeId`, and `isDirectory`. It contains no Android type and no raw filesystem path.
 - `identityKey` scopes identity by provider, source, and volume, preferring `documentId` over the
-  URI fallback. A URI alone is never a global database key.
+  URI fallback. Its versioned, length-prefixed encoding prevents delimiter collisions. A URI alone
+  is never a global database key; a document ID keeps identity stable when only the URI changes.
+  These are version 2 encodings; any future persisted version 1 identity keys/source IDs require
+  an explicit migration before database persistence is introduced.
 - `FileMetadata` keeps unknown display name, MIME type, size, and timestamps as `null`.
   `isDirectory` and `providerId` are derived from the handle so they cannot disagree with identity.
 - `FileCapabilities` distinguishes `SUPPORTED`, `TEMPORARILY_UNAVAILABLE`, `UNSUPPORTED`, and
@@ -117,12 +120,20 @@ engines, and everything depends only on `core` modules. No module ever depends o
 
 ### Streaming lifecycle
 
-- The caller owns every opened stream and closes it deterministically, normally with `use`.
-  `read`/`write`/`flush` are suspending; provider implementations must move blocking I/O off the
-  main thread and propagate coroutine cancellation.
-- `close` flushes and releases resources but is not an atomic-commit guarantee. Failed, cancelled,
-  or abandoned writes may leave partial content; callers must re-query metadata rather than assume
-  rollback. Public APIs never require whole-file byte arrays.
+- The caller owns every opened stream and closes it deterministically with the suspending `use`
+  helper or an explicit suspending `close`. `read`/`write`/`flush`/`close` are suspending; provider
+  implementations must move blocking I/O, including cleanup, off the main thread and propagate
+  coroutine cancellation.
+- The previous `Closeable`/`close()` contract was replaced because arbitrary provider close and
+  flush operations can block. External implementers and callers must migrate to the suspending API;
+  the suspending `use` helper preserves the familiar call-site shape and suppresses close failures
+  onto a primary block failure.
+- SAF close and flush run on IO with `NonCancellable` cleanup, serialize concurrent closes, and
+  retain close failures instead of silently ignoring them. Resource acquisition also closes a
+  stream or cursor if cancellation wins during opening. Cleanup is attempted even after
+  cancellation. `close` is not an atomic-commit guarantee; failed, cancelled, or abandoned writes
+  may leave partial content, so callers must re-query metadata. Public APIs never require
+  whole-file byte arrays.
 
 ### Fake provider testing
 
@@ -154,6 +165,14 @@ engines, and everything depends only on `core` modules. No module ever depends o
   descendants verified with `DocumentsContract.isChildDocument`.
 - Created and renamed documents are re-queried when possible; a provider-reported document type
   that contradicts the requested create operation is rejected.
+- SAF source IDs use a versioned, length-prefixed encoding of source kind, authority, and document
+  ID. Tree and individual-document sources therefore remain distinct, and document IDs are scoped
+  by authority and source.
+- If rename returns a new document ID/URI, the returned handle carries the new identity; the old
+  handle is not an alias. If an individual-document grant no longer covers the new ID, rename
+  fails with reauthorization required for the new URI and the grant is never elevated to a tree
+  grant. The provider operation may already have completed in that case; callers must requery and
+  reconcile it rather than assume rollback.
 - SAF does not reliably expose a volume ID, so SAF handles currently use `volumeId = null`.
   No content URI is converted to a guessed filesystem path.
 
@@ -163,23 +182,32 @@ engines, and everything depends only on `core` modules. No module ever depends o
   deterministically. Directory status comes from `DocumentsContract.Document.MIME_TYPE_DIR`;
   unknown values remain unknown. `FLAG_SUPPORTS_WRITE`, `FLAG_SUPPORTS_DELETE`,
   `FLAG_SUPPORTS_RENAME`, and `FLAG_DIR_SUPPORTS_CREATE` drive capability enforcement when present.
-- Directory listing uses a bounded `pageSize` cursor strategy, not provider-side paging. Resume
-  tokens contain a source ID, directory hash, offset, and checksum; they contain no raw document
-  URI/ID and are rejected when malformed or incompatible.
-- There is no snapshot consistency guarantee. Deleted or renamed entries can shift offsets between
-  pages, causing duplicates or skips; stale offsets yield an empty page. File contents are never
-  read during listing. Rows without a usable MIME type produce an explicit error rather than an
-  invented directory value.
+- SAF has no universal native offset pagination. Each `listDirectory` flow opens one child cursor
+  and reuses it for all emitted pages; a new flow or resume opens a new cursor and skips to the
+  authenticated offset. Only emitted rows are converted, and each emitted page is bounded by
+  `pageSize`. The provider cursor may still buffer the full result, and every resume re-queries and
+  skips that result; this is not a server-side paging guarantee.
+- Version 2 resume tokens use HMAC-SHA-256 with an app-private Android Keystore key. They bind the
+  source, directory hash, and offset, contain no raw document URI/ID, and are authenticated rather
+  than encrypted. The key is lazily created and reused. Key unavailability or invalidation fails
+  closed with a typed provider error; after key rotation old tokens are rejected and the caller
+  must restart with a null token. Legacy unkeyed checksum tokens and unknown versions are rejected.
+- There is no snapshot consistency guarantee or time-based token expiration. Deleted, inserted, or
+  renamed entries can shift offsets between pages, causing duplicates or skips; stale offsets yield
+  an empty page. File contents are never read during listing. Rows without a usable MIME type
+  produce an explicit error rather than an invented directory value.
 
 ### Streams and testing limitations
 
 - `WriteMode.REPLACE` maps to SAF mode `w` and may truncate; `APPEND` maps to `wa`. Streams use IO
-  dispatchers, preserve cancellation, and close flush/release resources without promising atomic
-  commits. Partial destination content is possible after failure or cancellation.
+  dispatchers for reads, writes, flushes, and closes. Close cleanup uses `NonCancellable`, preserves
+  cancellation and primary failures, and does not promise atomic commits. Partial destination
+  content is possible after failure or cancellation.
 - Robolectric tests use a real `DocumentsProvider` test double for URI, cursor, stream, and document
-  command behavior. No emulator or real third-party document provider was available, so device and
-  provider-specific compatibility remain unverified. High-level `DocumentsContract` helpers can
-  collapse some failures to `null`/`false`; these are mapped explicitly to typed errors.
+  command behavior. Robolectric does not provide an `AndroidKeyStore`, so Keystore key creation and
+  real device/provider behavior remain unverified. No emulator or real third-party document provider
+  was available. High-level `DocumentsContract` helpers can collapse some failures to `null`/`false`;
+  these are mapped explicitly to typed errors.
 
 ## Dependency injection
 
