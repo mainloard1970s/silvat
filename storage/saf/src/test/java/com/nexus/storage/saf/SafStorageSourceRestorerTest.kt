@@ -94,6 +94,31 @@ class SafStorageSourceRestorerTest {
     }
 
     @Test
+    fun grantCanBeRestoredAfterRevocationAndReauthorization() = runBlocking {
+        val descriptor = descriptor(treeIdentity)
+        backend.persistedGrants = listOf(
+            SafPersistedGrant(treeIdentity, setOf(SafGrantMode.READ), 100L),
+        )
+        assertEquals(
+            StorageSourceAccessState.ACCESSIBLE,
+            restorer.restore(listOf(descriptor)).single().lastAccessState,
+        )
+
+        backend.persistedGrants = emptyList()
+        assertEquals(
+            StorageSourceAccessState.PERMISSION_REVOKED,
+            restorer.restore(listOf(descriptor)).single().lastAccessState,
+        )
+
+        backend.persistedGrants = listOf(
+            SafPersistedGrant(treeIdentity, setOf(SafGrantMode.READ), 200L),
+        )
+        val reauthorized = restorer.restore(listOf(descriptor)).single()
+        assertEquals(StorageSourceAccessState.ACCESSIBLE, reauthorized.lastAccessState)
+        assertEquals(1, permissions.sources().size)
+    }
+
+    @Test
     fun individualDocumentGrantRemainsDocument() = runBlocking {
         val documentId = documents.addFile("root", "single.txt")
         val documentUri = DocumentsContract.buildDocumentUri(authority, documentId)

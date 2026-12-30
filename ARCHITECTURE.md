@@ -8,9 +8,11 @@ engines, and everything depends only on `core` modules. No module ever depends o
 
 ### 1. `app` — composition root
 
-- `MainActivity` and the NEXUS theme (colors, typography, shapes).
-- Wires feature modules together and will host the DI setup.
-- Contains no business logic and no storage code.
+- `NexusApplication` and `AppContainer` own the process-scoped composition root: one SQLite
+  database, one descriptor store, one durable source repository, and one restorer per provider.
+- `MainActivity` and the NEXUS theme (colors, typography, shapes). Startup restoration is launched
+  from the activity lifecycle scope; the activity does not own a second database or repository.
+- The composition root wires feature, data, and storage modules without introducing a DI framework.
 
 ### 2. `features:*` — UI
 
@@ -65,7 +67,7 @@ engines, and everything depends only on `core` modules. No module ever depends o
 | `data:*` | `core:*`, `storage:*`, `engines:*` |
 | `orchestration:scheduler` | `core:*`, `data:repositories`, `engines:*` |
 | `features:*` | `core:common`, `core:models`, `data:repositories` (contracts only) |
-| `app` | `features:*`, `core:*` |
+| `app` | `features:*`, `core:*`, `data:*`, and provider modules at the composition root |
 
 ## Storage access policy
 
@@ -355,13 +357,39 @@ engines, and everything depends only on `core` modules. No module ever depends o
 - Removal first persists `enabled=false` and `removalPending=true`, then performs provider removal,
   then deletes the descriptor. A failure leaves the row pending; restoration skips it and never
   resurrects it. Retrying removal is idempotent, including after process death.
+- Enabled sources move among `ACCESSIBLE`, `TEMPORARILY_UNAVAILABLE`, `PERMISSION_DENIED`,
+  `PERMISSION_REVOKED`, `REAUTHORIZATION_REQUIRED`, `UNSUPPORTED`, and `UNKNOWN` only after a fresh
+  provider check. Disable preserves the descriptor but unregisters its in-memory source; re-enable
+  requires current authorization. `removalPending` is a terminal recovery state until the explicit
+  remove retry deletes the descriptor.
 - Restoration validates descriptor schemas and identities, rejects duplicates, and writes the merged
   snapshot in one transaction. Provider failure leaves the previous database snapshot intact;
   coroutine cancellation is preserved. Last-known access state is informational until refreshed.
 
+## Application integration and startup restoration
+
+- `NexusApplication` creates one `AppContainer` per process. The container owns one `NexusDatabase`,
+  one `SqliteStorageSourceDescriptorStore`, one `DurableStorageSourceRepository`, and one SAF and
+  MediaStore restorer. The database is process-scoped rather than activity-scoped; tests and explicit
+  shutdown callers use the container's suspending `close()`, while normal process teardown releases
+  the SQLite helper with the process.
+- `MainActivity` launches `StartupSourceRestoration` from `lifecycleScope`. A mutex serializes
+  restoration calls within the process, and the repository's identity-checked merge makes repeated
+  restoration idempotent across activity or process recreation. The repository opens the durable
+  store lazily on the first restore.
+- Startup performs only source lifecycle work: read descriptors, restore enabled sources, revalidate
+  actual SAF grants and MediaStore permissions/selected access, and check collection/volume
+  availability. It does not list directories, scan files, or start indexing. Disabled and
+  removal-pending descriptors are preserved without being registered again.
+- Temporarily unavailable and permission-revoked descriptors remain persisted. Repeated restoration
+  is idempotent and revalidates current state. Database/provider failures propagate to the activity,
+  which logs only the exception class; cancellation is rethrown. A later explicit restore can retry.
+- Source descriptors contain identity and lifecycle state only. Future file-index records will refer
+  to `(providerId, sourceId)` separately; disabling or removing a source descriptor must not delete
+  those file records. No file-index records or scanner are implemented in this phase.
+
 ## Dependency injection
 
-Constructor injection is the required pattern. Hilt is the chosen DI library and will be
-introduced with the first injectable component (expected: `data:database`). It was deliberately
-left out of the phase 1 foundation to keep the initial build minimal; no service locator or
-global singletons will be used as a substitute.
+Constructor injection is the required pattern. `AppContainer` is the app composition root and
+wires the existing database, repository, and provider restorers explicitly. Hilt has not been added;
+no service locator or additional global singleton is used.

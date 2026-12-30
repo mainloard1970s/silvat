@@ -6,7 +6,7 @@ All modules apply the shared configuration in `gradle/shared/android-config.grad
 
 | Module | Namespace | Responsibility | Status |
 | --- | --- | --- | --- |
-| `app` | `com.nexus.app` | Entry point, theme, composition root | Implemented (placeholder UI) |
+| `app` | `com.nexus.app` | Application composition root, startup restoration, entry point, and theme | Implemented (placeholder UI) |
 | `core:common` | `com.nexus.core.common` | Shared pure-Kotlin utilities | Empty skeleton |
 | `core:models` | `com.nexus.core.models` | File identity, metadata, capabilities, and durable source descriptors | Implemented (pure Kotlin + unit tests) |
 | `core:security` | `com.nexus.core.security` | Security/crypto helpers | Empty skeleton |
@@ -29,7 +29,9 @@ All modules apply the shared configuration in `gradle/shared/android-config.grad
 
 ## Current Gradle dependencies
 
-- `app` → `features:dashboard`
+- `app` → `features:dashboard`, `core:models`, `core:storage-api`, `data:database`,
+  `data:repositories`, `storage:saf`, `storage:media-store`, and `kotlinx-coroutines-core` at the
+  composition root
 - `core:storage-api` → `core:models` and `kotlinx-coroutines-core`
 - `storage:saf` → `core:models`, `core:storage-api`, and `kotlinx-coroutines-core`
 - `storage:media-store` → `core:models`, `core:storage-api`, and `kotlinx-coroutines-core`; it has
@@ -37,9 +39,9 @@ All modules apply the shared configuration in `gradle/shared/android-config.grad
 - `data:database` → `core:models`, `core:storage-api`, and `kotlinx-coroutines-core`
 - `data:repositories` → `core:models`, `core:storage-api`, `data:database`, and
   `kotlinx-coroutines-core`; provider restorers are injected through core contracts
-- JUnit is test-only in `core:models`, `core:storage-api`, `data:database`, `data:repositories`,
-  `storage:saf`, and `storage:media-store`; Robolectric is test-only in the database, repository,
-  and storage provider modules for Android API and provider test doubles
+- JUnit is test-only in `app`, `core:models`, `core:storage-api`, `data:database`,
+  `data:repositories`, `storage:saf`, and `storage:media-store`; Robolectric is test-only in the app,
+  database, repository, and storage provider modules for Android API and provider test doubles
 - Compose/AndroidX dependencies remain in `app` and `features:dashboard`
 
 Remaining modules intentionally have no inter-module dependencies yet. Dependencies are added

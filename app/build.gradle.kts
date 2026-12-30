@@ -14,12 +14,23 @@ android {
         versionCode = 1
         versionName = "0.1.0"
     }
+
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
 }
 
 dependencies {
     implementation(project(":features:dashboard"))
+    implementation(project(":core:models"))
+    implementation(project(":core:storage-api"))
+    implementation(project(":data:database"))
+    implementation(project(":data:repositories"))
+    implementation(project(":storage:saf"))
+    implementation(project(":storage:media-store"))
 
     implementation(libs.androidx.core.ktx)
+    implementation(libs.kotlinx.coroutines.core)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(platform(libs.androidx.compose.bom))
@@ -31,4 +42,5 @@ dependencies {
     debugImplementation(libs.androidx.ui.tooling)
 
     testImplementation(libs.junit)
+    testImplementation(libs.robolectric.test)
 }

@@ -82,6 +82,27 @@ class MediaStoreStorageSourceRestorerTest {
     }
 
     @Test
+    fun volumeReappearanceRestoresAccess() = runBlocking {
+        val descriptor = descriptor()
+        restorer.register(descriptor)
+        volumes.remove("external_primary")
+        val unavailableProvider = newProvider()
+        val unavailableRestorer = MediaStoreStorageSourceRestorer(unavailableProvider, { 2_000L })
+        assertEquals(
+            StorageSourceAccessState.TEMPORARILY_UNAVAILABLE,
+            unavailableRestorer.restore(listOf(descriptor)).single().lastAccessState,
+        )
+
+        volumes += "external_primary"
+        val reappearedProvider = newProvider()
+        val reappearedRestorer = MediaStoreStorageSourceRestorer(reappearedProvider, { 2_000L })
+        val restored = reappearedRestorer.restore(listOf(descriptor)).single()
+
+        assertEquals(StorageSourceAccessState.ACCESSIBLE, restored.lastAccessState)
+        assertEquals(1, reappearedProvider.sources().size)
+    }
+
+    @Test
     fun disableAndRemoveOnlyUnregisterSource() = runBlocking {
         val descriptor = descriptor()
         restorer.register(descriptor)
@@ -94,6 +115,31 @@ class MediaStoreStorageSourceRestorerTest {
 
         restorer.remove(descriptor)
         assertTrue(provider.sources().isEmpty())
+    }
+
+    @Test
+    fun selectedVisualAccessChangesAreRevalidated() = runBlocking {
+        val descriptor = descriptor()
+        restorer.register(descriptor)
+        granted.remove("android.permission.READ_MEDIA_IMAGES")
+        granted += "android.permission.READ_MEDIA_VISUAL_USER_SELECTED"
+        val recreatedProvider = newProvider(permissions = permissions)
+        val recreatedRestorer = MediaStoreStorageSourceRestorer(recreatedProvider, { 2_000L })
+
+        val selected = recreatedRestorer.restore(listOf(descriptor)).single()
+
+        assertEquals(StorageSourceAccessState.ACCESSIBLE, selected.lastAccessState)
+        assertEquals(
+            MediaStorePermissionStatus.SELECTED_ONLY,
+            recreatedProvider.permissionState(
+                MediaStoreCollection.IMAGES,
+                MediaStoreOperation.READ,
+            ).status,
+        )
+
+        granted.remove("android.permission.READ_MEDIA_VISUAL_USER_SELECTED")
+        val revoked = recreatedRestorer.restore(listOf(descriptor)).single()
+        assertEquals(StorageSourceAccessState.PERMISSION_REVOKED, revoked.lastAccessState)
     }
 
     @Test

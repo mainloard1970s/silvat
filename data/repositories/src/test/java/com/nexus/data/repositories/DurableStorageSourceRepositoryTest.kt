@@ -118,6 +118,28 @@ class DurableStorageSourceRepositoryTest {
     }
 
     @Test
+    fun removalCanRetryAfterProviderCleanupBeforeDatabaseDelete() = runBlocking {
+        val store = FakeStore()
+        val restorer = FakeRestorer("media-store")
+        val repository = repository(store, restorer)
+        repository.register(descriptor())
+        store.deleteFailuresRemaining = 1
+
+        assertThrows(StorageException.UnknownFailure::class.java) {
+            runBlocking { repository.remove("media-store", "source") }
+        }
+        assertTrue(store.find("media-store", "source")!!.removalPending)
+
+        val recreatedRestorer = FakeRestorer("media-store")
+        val recreated = repository(store, recreatedRestorer)
+        recreated.restore()
+        assertTrue(store.find("media-store", "source")!!.removalPending)
+
+        recreated.remove("media-store", "source")
+        assertNull(store.find("media-store", "source"))
+    }
+
+    @Test
     fun documentIdentityIsNotElevatedDuringDiscovery() = runBlocking {
         val store = FakeStore()
         val restorer = FakeRestorer("saf")
@@ -194,6 +216,7 @@ class DurableStorageSourceRepositoryTest {
 
     private class FakeStore : StorageSourceDescriptorStore {
         private val values = linkedMapOf<Pair<String, String>, StorageSourceDescriptor>()
+        var deleteFailuresRemaining = 0
 
         override suspend fun find(providerId: String, sourceId: String): StorageSourceDescriptor? =
             values[providerId to sourceId]
@@ -210,8 +233,13 @@ class DurableStorageSourceRepositoryTest {
             descriptors.forEach { values[it.providerId to it.sourceId] = it }
         }
 
-        override suspend fun delete(providerId: String, sourceId: String): Boolean =
-            values.remove(providerId to sourceId) != null
+        override suspend fun delete(providerId: String, sourceId: String): Boolean {
+            if (deleteFailuresRemaining > 0) {
+                deleteFailuresRemaining--
+                throw StorageException.UnknownFailure(null, IOException("delete failed"))
+            }
+            return values.remove(providerId to sourceId) != null
+        }
     }
 
     private class FakeRestorer(
