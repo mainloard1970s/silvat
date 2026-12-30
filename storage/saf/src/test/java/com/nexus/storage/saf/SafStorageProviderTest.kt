@@ -369,6 +369,20 @@ class SafStorageProviderTest {
     }
 
     @Test
+    @Config(sdk = [28])
+    fun nonRootTreeChildRequiresReauthorizationBeforeApi29() {
+        runBlocking {
+            val root = registerTree()
+            documents.addFile("root", "child.txt")
+            val child = provider.listDirectory(root).toList().single().items.single().handle
+
+            assertThrows(StorageException.PermissionDenied::class.java) {
+                runBlocking { provider.queryMetadata(child) }
+            }
+        }
+    }
+
+    @Test
     fun nullStreamsBecomeTypedFailures() {
         val root = registerTree()
         val file = runBlocking { provider.createFile(root, "null.txt", "text/plain") }

@@ -50,6 +50,39 @@ class SafSourceRegistryTest {
     }
 
     @Test
+    fun restoreMergesDuplicateGrantsAndIsIdempotent() {
+        val backend = FakeBackend()
+        backend.persistedGrants = listOf(
+            SafPersistedGrant(identity, setOf(SafGrantMode.READ), 100L),
+            SafPersistedGrant(identity, setOf(SafGrantMode.WRITE), 100L),
+        )
+        val registry = SafSourceRegistry(backend, { 100L })
+
+        val restored = registry.restore()
+
+        assertEquals(1, restored.size)
+        assertEquals(setOf(SafGrantMode.READ, SafGrantMode.WRITE), restored.single().grantedModes)
+        assertEquals(100L, restored.single().registeredAtEpochMillis)
+        assertEquals(restored, registry.restore())
+        assertTrue(backend.taken.isEmpty())
+    }
+
+    @Test
+    fun targetedRestoreAndUnregisterDoNotReleaseGrant() {
+        val backend = FakeBackend()
+        backend.persistedGrants = listOf(SafPersistedGrant(identity, setOf(SafGrantMode.READ)))
+        val registry = SafSourceRegistry(backend, { 100L })
+        val sourceId = SafSourceIds.create(identity)
+
+        assertTrue(registry.restore(setOf("other")).isEmpty())
+        assertEquals(1, registry.restore(setOf(sourceId)).size)
+        registry.unregister(sourceId)
+
+        assertTrue(registry.sources().isEmpty())
+        assertTrue(backend.released.isEmpty())
+    }
+
+    @Test
     fun removeReleasesOnlyPersistedGrants() {
         val backend = FakeBackend()
         val registry = SafSourceRegistry(backend, { 100L })
@@ -64,6 +97,21 @@ class SafSourceRegistryTest {
         val transient = registry.register(identity, modes, persistable = false)
         registry.remove(transient.sourceId)
         assertEquals(1, backend.released.size)
+    }
+
+    @Test
+    fun conflictingRestoredIdentityIsRejected() {
+        val backend = FakeBackend()
+        backend.persistedGrants = listOf(
+            SafPersistedGrant(identity, setOf(SafGrantMode.READ)),
+            SafPersistedGrant(
+                identity.copy(selectedUri = StorageUri("content://documents/tree/other")),
+                setOf(SafGrantMode.WRITE),
+            ),
+        )
+        val registry = SafSourceRegistry(backend, { 100L })
+
+        assertThrows(StorageException.InvalidHandle::class.java) { registry.restore() }
     }
 
     @Test

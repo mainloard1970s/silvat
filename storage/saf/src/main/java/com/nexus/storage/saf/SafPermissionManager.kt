@@ -10,12 +10,25 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /** SAF picker and persistable-grant lifecycle. No permission is persisted from a URI string alone. */
-class SafPermissionManager(
-    context: Context,
-    private val clock: () -> Long = { System.currentTimeMillis() },
+class SafPermissionManager private constructor(
+    private val mapper: SafUriMapper,
+    private val backend: SafPermissionBackend,
+    private val clock: () -> Long,
 ) {
-    private val mapper = SafUriMapper()
-    private val backend = ContentResolverSafPermissionBackend(context.applicationContext, mapper)
+    constructor(
+        context: Context,
+        clock: () -> Long = { System.currentTimeMillis() },
+    ) : this(
+        SafUriMapper(),
+        ContentResolverSafPermissionBackend(context.applicationContext, SafUriMapper()),
+        clock,
+    )
+
+    internal constructor(
+        backend: SafPermissionBackend,
+        clock: () -> Long = { System.currentTimeMillis() },
+    ) : this(SafUriMapper(), backend, clock)
+
     private val registry = SafSourceRegistry(backend, clock)
 
     internal val uriMapper: SafUriMapper
@@ -46,9 +59,14 @@ class SafPermissionManager(
     suspend fun registerDocumentResult(resultCode: Int, data: Intent?): SafSourceRegistration =
         registerResult(resultCode, data, SafSourceKind.DOCUMENT)
 
-    suspend fun restorePersistedSources(): List<SafSourceRegistration> =
+    suspend fun restorePersistedSources(sourceIds: Set<String>? = null): List<SafSourceRegistration> =
         withSafErrors(null, ProviderOperation.QUERY_METADATA) {
-            withContext(Dispatchers.IO) { registry.restore() }
+            withContext(Dispatchers.IO) { registry.restore(sourceIds) }
+        }
+
+    internal suspend fun unregisterSource(sourceId: String) =
+        withSafErrors(null, ProviderOperation.DELETE) {
+            withContext(Dispatchers.IO) { registry.unregister(sourceId) }
         }
 
     suspend fun removeSource(sourceId: String) = withSafErrors(null, ProviderOperation.DELETE) {

@@ -86,30 +86,44 @@ internal class SafSourceRegistry(
         return registration
     }
 
-    fun restore(): List<SafSourceRegistration> {
-        return backend.persisted().filter { it.grantedModes.isNotEmpty() }.map { grant ->
-            val sourceId = SafSourceIds.create(grant.identity)
+    fun restore(sourceIds: Set<String>? = null): List<SafSourceRegistration> {
+        val grants = backend.persisted()
+            .filter { it.grantedModes.isNotEmpty() }
+            .filter { grant -> sourceIds == null || SafSourceIds.create(grant.identity) in sourceIds }
+        return grants.groupBy { SafSourceIds.create(it.identity) }.map { (sourceId, sourceGrants) ->
+            val identity = sourceGrants.first().identity
+            if (sourceGrants.any { it.identity != identity }) {
+                throw StorageException.InvalidHandle(null, "Conflicting SAF identities for one source")
+            }
+            val existingIdentity = identities[sourceId]
+            if (existingIdentity != null && existingIdentity != identity) {
+                throw StorageException.InvalidHandle(null, "SAF source identity changed during restoration")
+            }
             val registration = SafSourceRegistration(
                 sourceId = sourceId,
-                selectedUri = grant.identity.selectedUri,
-                kind = grant.identity.kind,
-                grantedModes = grant.grantedModes.toSet(),
+                selectedUri = identity.selectedUri,
+                kind = identity.kind,
+                grantedModes = sourceGrants.flatMap { it.grantedModes }.toSet(),
                 persisted = true,
-                registeredAtEpochMillis = grant.persistedTimeEpochMillis
-                ?: registrations[sourceId]?.registeredAtEpochMillis,
+                registeredAtEpochMillis = registrations[sourceId]?.registeredAtEpochMillis
+                    ?: sourceGrants.mapNotNull { it.persistedTimeEpochMillis }.minOrNull(),
             )
             registrations[sourceId] = registration
-            identities[sourceId] = grant.identity
+            identities[sourceId] = identity
             registration
         }
+    }
+
+    fun unregister(sourceId: String) {
+        registrations.remove(sourceId)
+        identities.remove(sourceId)
     }
 
     fun remove(sourceId: String) {
         val registration = registrations[sourceId] ?: return
         val identity = identities.getValue(sourceId)
         if (registration.persisted) backend.release(identity, registration.grantedModes)
-        registrations.remove(sourceId)
-        identities.remove(sourceId)
+        unregister(sourceId)
     }
 
     fun registration(sourceId: String): SafSourceRegistration? = registrations[sourceId]

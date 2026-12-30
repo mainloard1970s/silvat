@@ -8,12 +8,12 @@ All modules apply the shared configuration in `gradle/shared/android-config.grad
 | --- | --- | --- | --- |
 | `app` | `com.nexus.app` | Entry point, theme, composition root | Implemented (placeholder UI) |
 | `core:common` | `com.nexus.core.common` | Shared pure-Kotlin utilities | Empty skeleton |
-| `core:models` | `com.nexus.core.models` | File identity, metadata, and capability models | Implemented (pure Kotlin + unit tests) |
+| `core:models` | `com.nexus.core.models` | File identity, metadata, capabilities, and durable source descriptors | Implemented (pure Kotlin + unit tests) |
 | `core:security` | `com.nexus.core.security` | Security/crypto helpers | Empty skeleton |
 | `core:permissions` | `com.nexus.core.permissions` | Permission contracts and helpers | Empty skeleton |
-| `core:storage-api` | `com.nexus.core.storageapi` | Provider contracts, suspending streams, errors, and fake provider tests | Implemented (contracts + unit tests) |
-| `data:database` | `com.nexus.data.database` | Room database and operation journal | Empty skeleton |
-| `data:repositories` | `com.nexus.data.repositories` | Repository implementations | Empty skeleton |
+| `core:storage-api` | `com.nexus.core.storageapi` | Provider contracts, suspending streams, errors, source repository/restorer contracts, and fake provider tests | Implemented (contracts + unit tests) |
+| `data:database` | `com.nexus.data.database` | Single versioned SQLite source-descriptor store and migrations | Implemented |
+| `data:repositories` | `com.nexus.data.repositories` | Durable source lifecycle and provider restoration coordination | Implemented |
 | `storage:saf` | `com.nexus.storage.saf` | SAF provider, grant lifecycle, authenticated resume tokens, and Robolectric tests | Implemented |
 | `storage:media-store` | `com.nexus.storage.mediastore` | MediaStore collections, permissions, streaming, pending writes, and tests | Implemented |
 | `engines:scanner` | `com.nexus.engines.scanner` | File indexing and metadata scan | Empty skeleton |
@@ -34,9 +34,12 @@ All modules apply the shared configuration in `gradle/shared/android-config.grad
 - `storage:saf` → `core:models`, `core:storage-api`, and `kotlinx-coroutines-core`
 - `storage:media-store` → `core:models`, `core:storage-api`, and `kotlinx-coroutines-core`; it has
   no dependency on `storage:saf`
-- JUnit is test-only in `core:models`, `core:storage-api`, `storage:saf`, and `storage:media-store`;
-  Robolectric is test-only in both storage provider modules for Android API and provider test
-  doubles
+- `data:database` → `core:models`, `core:storage-api`, and `kotlinx-coroutines-core`
+- `data:repositories` → `core:models`, `core:storage-api`, `data:database`, and
+  `kotlinx-coroutines-core`; provider restorers are injected through core contracts
+- JUnit is test-only in `core:models`, `core:storage-api`, `data:database`, `data:repositories`,
+  `storage:saf`, and `storage:media-store`; Robolectric is test-only in the database, repository,
+  and storage provider modules for Android API and provider test doubles
 - Compose/AndroidX dependencies remain in `app` and `features:dashboard`
 
 Remaining modules intentionally have no inter-module dependencies yet. Dependencies are added

@@ -93,6 +93,10 @@ class MediaStoreStorageProvider internal constructor(
 
     fun sources(): List<MediaStoreSourceRegistration> = registry.sources()
 
+    internal fun unregisterSource(sourceId: String) {
+        registry.remove(sourceId)
+    }
+
     suspend fun rootHandle(sourceId: String): FileHandle =
         withMediaStoreErrors(null, ProviderOperation.CHECK_ACCESSIBILITY) {
             rootHandle(requireSource(sourceId))

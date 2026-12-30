@@ -2,6 +2,7 @@ package com.nexus.storage.saf
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
@@ -376,12 +377,16 @@ class SafStorageProvider(
             SafSourceKind.TREE -> {
                 val isRoot = reference.documentId == identity.documentId
                 if (!isRoot) {
-                    val isChild = withContext(Dispatchers.IO) {
-                        DocumentsContract.isChildDocument(
-                            resolver,
-                            Uri.parse(identity.rootUri.value),
-                            reference.uri,
-                        )
+                    val isChild = if (Build.VERSION.SDK_INT >= 29) {
+                        withContext(Dispatchers.IO) {
+                            DocumentsContract.isChildDocument(
+                                resolver,
+                                Uri.parse(identity.rootUri.value),
+                                reference.uri,
+                            )
+                        }
+                    } else {
+                        false
                     }
                     if (!isChild) {
                         throw StorageException.PermissionDenied(

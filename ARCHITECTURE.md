@@ -21,7 +21,8 @@ engines, and everything depends only on `core` modules. No module ever depends o
 
 ### 3. `data:*` — data ownership
 
-- `data:database`: Room database, DAOs, entities, and the operation journal used for recovery.
+- `data:database`: one versioned SQLite database and the source-descriptor store. The repository
+  does not create a second database or assume a Room schema that does not exist.
 - `data:repositories`: repository implementations behind the contracts; coordinates storage
   providers and engines. This is the only layer that orchestrates reads/writes.
 
@@ -33,6 +34,9 @@ engines, and everything depends only on `core` modules. No module ever depends o
   user-selected document trees and individual documents, including explicit grant lifecycle.
 - `storage:media-store`: implemented MediaStore provider for images, video, audio, and supported
   Downloads collections, with API-aware permissions and pending-item writes.
+- `storage:saf` and `storage:media-store` each provide a `StorageSourceRestorer` adapter for
+  durable source restoration. The adapters depend only on core contracts; neither provider depends
+  on `data:*` or on the other provider.
 - `storage:*` modules implement `core:storage-api` contracts and depend only on `core` modules.
 
 ### 5. `engines:*` — pure processing logic
@@ -163,7 +167,8 @@ engines, and everything depends only on `core` modules. No module ever depends o
   converted to its root **document** URI and is never treated as an ordinary file. Handles are
   canonicalized to the registered tree/document URI before provider access. Individual document
   grants are restricted to that exact document; tree grants are restricted to the root and
-  descendants verified with `DocumentsContract.isChildDocument`.
+  descendants verified with `DocumentsContract.isChildDocument` on API 29+. On API 26–28, non-root
+  tree-child access requires reauthorization rather than using an unsafe fallback.
 - Created and renamed documents are re-queried when possible; a provider-reported document type
   that contradicts the requested create operation is rejected.
 - SAF source IDs use a versioned, length-prefixed encoding of source kind, authority, and document
@@ -302,6 +307,57 @@ engines, and everything depends only on `core` modules. No module ever depends o
   consent; they do not prove compatibility with real MediaStore providers or device manufacturers.
   Robolectric does not provide `AndroidKeyStore`, and no emulator/real-device verification was
   available.
+
+## Durable storage source registry
+
+### Descriptor and identity
+
+- `StorageSourceDescriptor` is an Android-independent, schema-versioned value containing provider ID,
+  source ID, source kind, optional category/volume/display information, registration and last
+  successful access-check timestamps, last known access state, enabled state, removal-pending state,
+  and descriptor schema version (currently 2).
+- `(providerId, sourceId)` is the durable identity key. Kind, category, and volume are validated
+  during restoration so a changed identity cannot silently replace another source. Source identity,
+  the persisted descriptor, and current authorization are distinct: a stored descriptor or
+  `lastAccessState` is never proof that permission is currently granted.
+- No `ContentResolver`, cursor, stream, live provider, or transient Android object is persisted.
+  SAF selected URIs remain only in Android's persistable-grant store; the new descriptor table does
+  not duplicate them.
+
+### Persistence and migrations
+
+- `data:database` owns the single `nexus-storage.db` SQLite database through `NexusDatabase` and
+  `SqliteStorageSourceDescriptorStore`. There is no Room schema or second database in this phase.
+- Database schema version 2 uses a composite primary key and unique constraint on
+  `(provider_id, source_id)`, plus a provider/source lookup index. All database work runs on the IO
+  dispatcher; multi-row snapshots and updates use SQLite transactions.
+- The explicit 1→2 migration adds `removal_pending`, upgrades descriptor schema metadata to 2, and
+  preserves existing rows and the lookup index. Downgrades and unknown upgrade paths fail instead
+  of dropping data. An interrupted snapshot rolls back to the previous transaction state.
+- Source descriptor writes touch only `storage_sources`; they do not delete indexed file records.
+
+### Provider restoration and lifecycle
+
+- `core:storage-api` defines the repository, descriptor-store, and restorer contracts.
+  `data:repositories` coordinates them without importing Android or either provider. Provider-specific
+  restoration remains in `SafStorageSourceRestorer` and `MediaStoreStorageSourceRestorer`.
+- SAF restoration starts from actual `ContentResolver.persistedUriPermissions` grants, supports
+  targeted/idempotent restore, merges duplicate grant records without losing modes, and preserves
+  tree versus individual-document identity. Missing grants become `PERMISSION_REVOKED`; current read
+  grants and provider accessibility are checked before reporting `ACCESSIBLE`.
+- MediaStore restoration re-registers the descriptor's collection and reliably known volume, then
+  rechecks current runtime permission state. Missing or renamed volumes become
+  `TEMPORARILY_UNAVAILABLE`, not permanent deletion. Disabled and removal-pending sources are not
+  registered again.
+- Disable unregisters the in-memory provider source without releasing a SAF grant. Re-enable
+  restores it only after current authorization succeeds. Explicit removal is the only operation
+  that releases a persisted SAF grant.
+- Removal first persists `enabled=false` and `removalPending=true`, then performs provider removal,
+  then deletes the descriptor. A failure leaves the row pending; restoration skips it and never
+  resurrects it. Retrying removal is idempotent, including after process death.
+- Restoration validates descriptor schemas and identities, rejects duplicates, and writes the merged
+  snapshot in one transaction. Provider failure leaves the previous database snapshot intact;
+  coroutine cancellation is preserved. Last-known access state is informational until refreshed.
 
 ## Dependency injection
 

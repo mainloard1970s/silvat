@@ -42,6 +42,11 @@ internal class MediaStoreSourceRegistry {
     fun source(sourceId: String): ResolvedMediaStoreSource? = sources[sourceId]
 
     @Synchronized
+    fun remove(sourceId: String) {
+        sources.remove(sourceId)
+    }
+
+    @Synchronized
     fun sources(): List<MediaStoreSourceRegistration> = sources.values
         .map { it.registration }
         .sortedBy { it.sourceId }
