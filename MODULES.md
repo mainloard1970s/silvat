@@ -1,0 +1,38 @@
+# NEXUS Modules
+
+All modules apply the shared configuration in `gradle/shared/android-config.gradle`
+(compileSdk 37.2, minSdk 26, Java 17, Build-Tools 37.0.0). Each module declares only its
+`namespace` and its own dependencies. Versions are centralized in `gradle/libs.versions.toml`.
+
+| Module | Namespace | Responsibility | Status |
+| --- | --- | --- | --- |
+| `app` | `com.nexus.app` | Entry point, theme, composition root | Implemented (placeholder UI) |
+| `core:common` | `com.nexus.core.common` | Shared pure-Kotlin utilities | Empty skeleton |
+| `core:models` | `com.nexus.core.models` | Domain models | Empty skeleton |
+| `core:security` | `com.nexus.core.security` | Security/crypto helpers | Empty skeleton |
+| `core:permissions` | `com.nexus.core.permissions` | Permission contracts and helpers | Empty skeleton |
+| `core:storage-api` | `com.nexus.core.storageapi` | Storage access contracts (URI/stream based) | Empty skeleton |
+| `data:database` | `com.nexus.data.database` | Room database and operation journal | Empty skeleton |
+| `data:repositories` | `com.nexus.data.repositories` | Repository implementations | Empty skeleton |
+| `storage:saf` | `com.nexus.storage.saf` | SAF storage provider | Empty skeleton |
+| `storage:media-store` | `com.nexus.storage.mediastore` | MediaStore provider | Empty skeleton |
+| `engines:scanner` | `com.nexus.engines.scanner` | File indexing and metadata scan | Empty skeleton |
+| `engines:hashing` | `com.nexus.engines.hashing` | Streaming content signatures | Empty skeleton |
+| `engines:duplicate` | `com.nexus.engines.duplicate` | Exact duplicate detection | Empty skeleton |
+| `engines:compression` | `com.nexus.engines.compression` | Archive compression | Empty skeleton |
+| `engines:extraction` | `com.nexus.engines.extraction` | Archive extraction | Empty skeleton |
+| `engines:recovery` | `com.nexus.engines.recovery` | Interrupted-operation recovery | Empty skeleton |
+| `orchestration:scheduler` | `com.nexus.orchestration.scheduler` | WorkManager scheduling | Empty skeleton |
+| `features:dashboard` | `com.nexus.features.dashboard` | Dashboard UI | Implemented (empty state) |
+| `features:explorer` | `com.nexus.features.explorer` | File explorer UI | Empty skeleton |
+| `features:settings` | `com.nexus.features.settings` | Settings UI | Empty skeleton |
+
+## Current Gradle dependencies
+
+Only two project dependencies are wired, matching the implemented code:
+
+- `app` → `features:dashboard`
+- Compose/AndroidX dependencies in `app` and `features:dashboard` only
+
+All other modules intentionally have no inter-module dependencies yet. Dependencies are added
+with implementation work, following the rules in [ARCHITECTURE.md](ARCHITECTURE.md).
