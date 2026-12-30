@@ -112,14 +112,14 @@ class SqliteStorageSourceDescriptorStoreTest {
         val original = descriptor()
         store.upsert(original)
         database.write { db ->
-            db.execSQL("CREATE TABLE indexed_files (file_id TEXT PRIMARY KEY, source_id TEXT)")
-            db.execSQL("INSERT INTO indexed_files VALUES ('file-1', 'source')")
+            db.execSQL("CREATE TABLE unrelated_records (file_id TEXT PRIMARY KEY, source_id TEXT)")
+            db.execSQL("INSERT INTO unrelated_records VALUES ('file-1', 'source')")
         }
 
         assertTrue(store.delete("media-store", "source"))
 
         database.read { db ->
-            db.query("indexed_files", null, null, null, null, null, null).use { cursor ->
+            db.query("unrelated_records", null, null, null, null, null, null).use { cursor ->
                 assertEquals(1, cursor.count)
                 assertTrue(cursor.moveToFirst())
                 assertEquals("file-1", cursor.getString(0))

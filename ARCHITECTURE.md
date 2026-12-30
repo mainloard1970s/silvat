@@ -23,8 +23,8 @@ engines, and everything depends only on `core` modules. No module ever depends o
 
 ### 3. `data:*` — data ownership
 
-- `data:database`: one versioned SQLite database and the source-descriptor store. The repository
-  does not create a second database or assume a Room schema that does not exist.
+- `data:database`: one versioned SQLite database and the source-descriptor and file-index stores.
+  The repository does not create a second database or assume a Room schema that does not exist.
 - `data:repositories`: repository implementations behind the contracts; coordinates storage
   providers and engines. This is the only layer that orchestrates reads/writes.
 
@@ -387,6 +387,79 @@ engines, and everything depends only on `core` modules. No module ever depends o
 - Source descriptors contain identity and lifecycle state only. Future file-index records will refer
   to `(providerId, sourceId)` separately; disabling or removing a source descriptor must not delete
   those file records. No file-index records or scanner are implemented in this phase.
+
+## Phase 3A file index foundation
+
+### Domain, identity, and locators
+
+- `core:models` now contains Android-independent file-index records, observations, sessions,
+  directory states, coverage values, and schema versions. `core:storage-api` contains the
+  transactional `FileIndexRepository` contract and its request/result/error types.
+- Internal `recordId` is independent of provider identity and current location. Provider identity
+  keys use versioned, length-prefixed provider/source/volume/document fields. Volume is represented
+  explicitly, including null. Location-only and unknown identities have no durable provider key and
+  are never merged using a name, URI, size, or timestamp.
+- `FileLocation.uri` is transient and is never written to SQLite. A provider-document locator persists
+  only its provider document ID and derived location key. An opaque locator persists only a
+  provider-approved opaque value. An unreconstructible locator persists only its marker and requires
+  revalidation; no raw URI or guessed path is stored.
+- Provider document IDs and opaque values can reveal provider-specific names or storage structure.
+  App-private SQLite is not assumed to be encrypted. Display names and other indexed metadata are
+  likewise sensitive app-private data. No custom cryptography or protected locator store is introduced
+  in this phase. If a future protected locator cannot be reconstructed or decrypted, it must become
+  unreconstructible and require revalidation rather than being replaced with a guessed location.
+- Identity and location collisions are retained as open rows in `index_identity_conflicts`; they are
+  not silently resolved and are recoverable through `identityConflicts`. Observation IDs are globally
+  unique persisted values and immutable within a page commit.
+
+### Sessions and transactional writes
+
+- Only `RUNNING` is active. Starting a session requires no running session for the same provider and
+  source and allocates a new monotonically increasing generation. An active start fails instead of
+  replacing the existing session. A per-source runtime row and a partial unique index enforce the
+  active-session invariant in SQLite; the durable repository also serializes local mutations.
+- Allowed transitions are `RUNNING` to `COMPLETED`, `PARTIALLY_COMPLETED`, `CANCELLED`, `FAILED`, or
+  `NEEDS_REVALIDATION`. `PARTIALLY_COMPLETED`, `CANCELLED`, `FAILED`, and `NEEDS_REVALIDATION` can
+  resume only with compatible persisted resume state; revalidation is mandatory for permission or
+  explicit revalidation states. `COMPLETED` requires a new session, and an already running session
+  cannot be resumed. Resume preserves session ID, generation, counters, and history.
+- Session transitions and each page commit are transactional. Commits carry input and next tokens,
+  directory identity, session generation, token version, and all schema versions. A stale generation,
+  wrong source/directory, incompatible schema, or mismatched token is rejected rather than skipped.
+  Replaying an identical commit is idempotent; reusing a commit or observation ID with different
+  content creates a conflict.
+
+### Directory reconciliation guarantees
+
+- Directory registration and page commits are persistence primitives only; there is no scanner or
+  traversal loop. `completeDirectory` records enumeration state but does not reconcile files.
+- `completeSession` reconciles only when every directory in that session is `FULLY_SCANNED` with
+  `COMPLETE_FLOW` quality. Partial, failed, cancelled, permission-limited, or mutation-risk sessions
+  do not reconcile. Provider mutation is represented as `MUTATION_RISK`/`NEEDS_REVALIDATION`.
+- Reconciliation is set-based and generation-checked. Records observed anywhere in the current
+  session are excluded, so a move between directories is not hidden by scan order. Other unseen
+  records in fully enumerated directories become `STALE_CANDIDATE`, never `DELETED_CONFIRMED`, and
+  no index row is deleted by reconciliation. Conflicts, source-removed, and confirmed-deleted records
+  are excluded.
+- Offset pagination has no snapshot guarantee. An incomplete listing never proves deletion, and a
+  stale candidate is only a revalidation signal. A move into an unvisited area can remain uncertain;
+  it is not automatically deleted.
+
+### Schema, coverage, and deferred work
+
+- Database schema version 3 adds `index_source_runtime`, `index_sessions`,
+  `directory_index_states`, `indexed_files`, `index_observations`, `index_page_commits`, and
+  `index_identity_conflicts`. Fresh databases, 1→2→3, and 2→3 migrations are supported. Migration
+  failure rolls back without deleting source descriptors or unrelated records. There are no
+  foreign-key cascades and no fingerprint table.
+- Coverage access scope is provider-neutral: `FULL`, `SELECTED`, `SINGLE_DOCUMENT`, `TREE_SUBTREE`,
+  or `UNKNOWN`. It is supplied with the session, defaults to `UNKNOWN`, and is never inferred from
+  returned files. Selected and limited scopes remain partial even when their known directories are
+  fully enumerated. `scopedEnumerationComplete` describes only known directories in the requested
+  scope; it never means the entire device was indexed.
+- `engines:scanner` remains unimplemented. Traversal, content reads, hashing, fingerprinting,
+  duplicate detection, compression, automatic file operations, and startup indexing are deferred.
+  Provider access-scope inspection and shared provider composition remain scanner integration work.
 
 ## Dependency injection
 

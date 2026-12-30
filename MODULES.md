@@ -8,12 +8,12 @@ All modules apply the shared configuration in `gradle/shared/android-config.grad
 | --- | --- | --- | --- |
 | `app` | `com.nexus.app` | Application composition root, startup restoration, entry point, and theme | Implemented (placeholder UI) |
 | `core:common` | `com.nexus.core.common` | Shared pure-Kotlin utilities | Empty skeleton |
-| `core:models` | `com.nexus.core.models` | File identity, metadata, capabilities, and durable source descriptors | Implemented (pure Kotlin + unit tests) |
+| `core:models` | `com.nexus.core.models` | File identity, metadata, capabilities, durable source descriptors, and file-index domain models | Implemented (pure Kotlin + unit tests) |
 | `core:security` | `com.nexus.core.security` | Security/crypto helpers | Empty skeleton |
 | `core:permissions` | `com.nexus.core.permissions` | Permission contracts and helpers | Empty skeleton |
-| `core:storage-api` | `com.nexus.core.storageapi` | Provider contracts, suspending streams, errors, source repository/restorer contracts, and fake provider tests | Implemented (contracts + unit tests) |
-| `data:database` | `com.nexus.data.database` | Single versioned SQLite source-descriptor store and migrations | Implemented |
-| `data:repositories` | `com.nexus.data.repositories` | Durable source lifecycle and provider restoration coordination | Implemented |
+| `core:storage-api` | `com.nexus.core.storageapi` | Provider contracts, suspending streams, errors, source and file-index repository contracts, and fake provider tests | Implemented (contracts + unit tests) |
+| `data:database` | `com.nexus.data.database` | Single versioned SQLite source/file-index stores and schema 3 migrations | Implemented |
+| `data:repositories` | `com.nexus.data.repositories` | Durable source lifecycle, provider restoration, and file-index repositories | Implemented |
 | `storage:saf` | `com.nexus.storage.saf` | SAF provider, grant lifecycle, authenticated resume tokens, and Robolectric tests | Implemented |
 | `storage:media-store` | `com.nexus.storage.mediastore` | MediaStore collections, permissions, streaming, pending writes, and tests | Implemented |
 | `engines:scanner` | `com.nexus.engines.scanner` | File indexing and metadata scan | Empty skeleton |

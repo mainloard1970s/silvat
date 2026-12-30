@@ -19,10 +19,11 @@
 
 ## Phase 3 — Scanning and duplicates
 
+- [x] Phase 3A file-index foundation in core/data modules; `engines:scanner` remains unimplemented
 - [ ] `engines:scanner`: incremental indexing of user-accessible files
 - [ ] `engines:hashing`: streaming signatures
 - [ ] `engines:duplicate`: exact duplicate detection with verification before any deletion
-- [ ] Room schema in `data:database` for indexed files
+- [x] SQLite file-index schema and migrations in `data:database` (schema 3; no Room)
 
 ## Phase 4 — Archives
 
