@@ -71,6 +71,18 @@ data class IndexResumeState(
     }
 }
 
+data class IndexSessionOwnership(
+    val fencingToken: Long,
+    val ownerId: String?,
+    val leaseExpiresAtEpochMillis: Long?,
+) {
+    init {
+        require(fencingToken > 0)
+        require(ownerId == null || ownerId.isNotBlank())
+        require(leaseExpiresAtEpochMillis == null || leaseExpiresAtEpochMillis >= 0)
+    }
+}
+
 data class IndexSession(
     val sessionId: String,
     val providerId: String,
@@ -88,6 +100,7 @@ data class IndexSession(
     val cancelRequested: Boolean = false,
     val failureReason: IndexFailureReason? = null,
     val schemaVersions: IndexSchemaVersions = IndexSchemaVersions(),
+    val ownership: IndexSessionOwnership? = null,
 ) {
     init {
         require(sessionId.isNotBlank())

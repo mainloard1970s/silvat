@@ -1,11 +1,17 @@
 package com.nexus.data.database
 
+import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteException
 import android.database.sqlite.SQLiteOpenHelper
+import com.nexus.core.models.DirectoryEnumerationQuality
+import com.nexus.core.models.DirectoryScanState
+import com.nexus.core.models.IndexFailureReason
+import com.nexus.core.models.IndexSessionState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
@@ -25,10 +31,11 @@ class NexusDatabase internal constructor(
             db.execSQL(CREATE_STORAGE_SOURCES_V2)
             db.execSQL(CREATE_STORAGE_SOURCES_INDEX)
             createIndexSchema(db)
+            createSchema4(db)
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-            if (newVersion != 2 && newVersion != 3) {
+            if (newVersion !in 2..4) {
                 throw SQLiteException("Unsupported database upgrade: $oldVersion->$newVersion")
             }
             var version = oldVersion
@@ -40,6 +47,10 @@ class NexusDatabase internal constructor(
             if (version == 2 && newVersion >= 3) {
                 migrate2To3(db)
                 version = 3
+            }
+            if (version == 3 && newVersion >= 4) {
+                migrate3To4(db)
+                version = 4
             }
             if (version != newVersion) {
                 throw SQLiteException("Unsupported database upgrade: $oldVersion->$newVersion")
@@ -60,8 +71,19 @@ class NexusDatabase internal constructor(
             createIndexSchema(db)
         }
 
+        private fun migrate3To4(db: SQLiteDatabase) {
+            createSchema4(db)
+        }
+
         private fun createIndexSchema(db: SQLiteDatabase) {
             INDEX_SCHEMA_STATEMENTS.forEach(db::execSQL)
+        }
+
+        private fun createSchema4(db: SQLiteDatabase) {
+            validateLegacyIndexEnums(db)
+            SCHEMA4_DDL_STATEMENTS.forEach(db::execSQL)
+            recoverLegacyRunningSessions(db)
+            SCHEMA4_TRIGGER_STATEMENTS.forEach(db::execSQL)
         }
     }
 
@@ -70,25 +92,167 @@ class NexusDatabase internal constructor(
         block(helper.readableDatabase)
     }
 
-    suspend fun <T> write(block: (SQLiteDatabase) -> T): T = withContext(Dispatchers.IO) {
-        currentCoroutineContext().ensureActive()
-        val db = helper.writableDatabase
-        db.beginTransaction()
-        try {
-            val result = block(db)
+    suspend fun <T> write(block: (SQLiteDatabase) -> T): T = writeImmediate(block)
+
+    suspend fun <T> writeImmediate(block: (SQLiteDatabase) -> T): T = withContext(Dispatchers.IO) {
+        var busyRetries = 0
+        while (true) {
             currentCoroutineContext().ensureActive()
-            db.setTransactionSuccessful()
-            result
-        } finally {
-            db.endTransaction()
+            val db = helper.writableDatabase
+            var begun = false
+            var retry = false
+            try {
+                db.beginTransactionNonExclusive()
+                begun = true
+                val result = block(db)
+                currentCoroutineContext().ensureActive()
+                db.setTransactionSuccessful()
+                return@withContext result
+            } catch (error: SQLiteException) {
+                if (isBusy(error) && busyRetries < MAX_BUSY_RETRIES) {
+                    busyRetries++
+                    retry = true
+                } else {
+                    throw error
+                }
+            } finally {
+                if (begun) db.endTransaction()
+            }
+            if (retry) delay(BUSY_RETRY_DELAY_MILLIS)
+        }
+        throw IllegalStateException("unreachable")
+    }
+
+    suspend fun close() = withContext(Dispatchers.IO) {
+        helper.close()
+    }
+
+    private fun validateLegacyIndexEnums(db: SQLiteDatabase) {
+        try {
+            db.rawQuery("SELECT state, failure_reason FROM index_sessions", null).use { cursor ->
+                while (cursor.moveToNext()) {
+                    IndexSessionState.valueOf(cursor.getString(0))
+                    if (!cursor.isNull(1)) IndexFailureReason.valueOf(cursor.getString(1))
+                }
+            }
+            db.rawQuery(
+                "SELECT state, enumeration_quality, failure_reason FROM directory_index_states",
+                null,
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    DirectoryScanState.valueOf(cursor.getString(0))
+                    DirectoryEnumerationQuality.valueOf(cursor.getString(1))
+                    if (!cursor.isNull(2)) IndexFailureReason.valueOf(cursor.getString(2))
+                }
+            }
+        } catch (error: IllegalArgumentException) {
+            throw SQLiteException("Invalid legacy index enum", error)
         }
     }
 
-    suspend fun close() = withContext(Dispatchers.IO) { helper.close() }
+    private fun recoverLegacyRunningSessions(db: SQLiteDatabase) {
+        val sessions = db.rawQuery(
+            "SELECT session_id, provider_id, source_id, generation, state, failure_reason, " +
+                "completed_at_epoch_millis FROM index_sessions WHERE state = 'RUNNING'",
+            null,
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) {
+                    add(
+                        LegacySession(
+                            sessionId = cursor.getString(0),
+                            providerId = cursor.getString(1),
+                            sourceId = cursor.getString(2),
+                            generation = cursor.getLong(3),
+                            state = cursor.getString(4),
+                            failureReason = if (cursor.isNull(5)) null else cursor.getString(5),
+                            completedAt = if (cursor.isNull(6)) null else cursor.getLong(6),
+                        ),
+                    )
+                }
+            }
+        }
+        sessions.forEach { session ->
+            try {
+                IndexSessionState.valueOf(session.state)
+                session.failureReason?.let(IndexFailureReason::valueOf)
+            } catch (error: IllegalArgumentException) {
+                throw SQLiteException("Invalid legacy index enum", error)
+            }
+            requireMigration(session.completedAt == null, "Legacy RUNNING session has a completion timestamp")
+            val runtime = db.rawQuery(
+                "SELECT generation, active_session_id, fencing_token FROM index_source_runtime " +
+                    "WHERE provider_id = ? AND source_id = ?",
+                arrayOf(session.providerId, session.sourceId),
+            ).use { cursor ->
+                if (!cursor.moveToFirst()) {
+                    null
+                } else {
+                    val row = Triple(
+                        cursor.getLong(0),
+                        if (cursor.isNull(1)) null else cursor.getString(1),
+                        if (cursor.isNull(2)) null else cursor.getLong(2),
+                    )
+                    requireMigration(!cursor.moveToNext(), "Ambiguous runtime ownership")
+                    row
+                }
+            }
+            val ownership = runtime ?: throw SQLiteException("Missing legacy runtime ownership")
+            requireMigration(ownership.first == session.generation, "Legacy runtime generation mismatch")
+            requireMigration(ownership.second == session.sessionId, "Legacy runtime session mismatch")
+            requireMigration(ownership.third == null, "Legacy runtime unexpectedly fenced")
+            val activeCount = countRawDb(
+                db,
+                "SELECT COUNT(*) FROM index_sessions WHERE provider_id = ? AND source_id = ? " +
+                    "AND state = 'RUNNING'",
+                arrayOf(session.providerId, session.sourceId),
+            )
+            requireMigration(activeCount == 1, "Ambiguous legacy active session")
+            val now = databaseNowMs(db)
+            val sessionValues = ContentValues().apply {
+                put("state", IndexSessionState.NEEDS_REVALIDATION.name)
+                put("failure_reason", IndexFailureReason.REVALIDATION_REQUIRED.name)
+                put("updated_at_epoch_millis", now)
+            }
+            val sessionUpdated = db.update(
+                TABLE_INDEX_SESSIONS,
+                sessionValues,
+                "session_id = ? AND provider_id = ? AND source_id = ? AND generation = ? " +
+                    "AND state = 'RUNNING' AND fencing_token IS NULL",
+                arrayOf(
+                    session.sessionId,
+                    session.providerId,
+                    session.sourceId,
+                    session.generation.toString(),
+                ),
+            )
+            requireMigration(sessionUpdated == 1, "Legacy session recovery CAS failed")
+            val runtimeValues = ContentValues().apply {
+                put("updated_at_epoch_millis", now)
+            }
+            val runtimeUpdated = db.update(
+                TABLE_INDEX_SOURCE_RUNTIME,
+                runtimeValues,
+                "provider_id = ? AND source_id = ? AND generation = ? " +
+                    "AND active_session_id = ? AND fencing_token IS NULL",
+                arrayOf(
+                    session.providerId,
+                    session.sourceId,
+                    session.generation.toString(),
+                    session.sessionId,
+                ),
+            )
+            requireMigration(runtimeUpdated == 1, "Legacy runtime recovery CAS failed")
+        }
+    }
+
+    private fun requireMigration(condition: Boolean, message: String) {
+        if (!condition) throw SQLiteException(message)
+    }
 
     internal companion object {
         const val DATABASE_NAME = "nexus-storage.db"
-        const val DATABASE_VERSION = 3
+        const val DATABASE_VERSION = 4
         const val TABLE_STORAGE_SOURCES = "storage_sources"
         const val TABLE_INDEX_SOURCE_RUNTIME = "index_source_runtime"
         const val TABLE_INDEX_SESSIONS = "index_sessions"
@@ -97,6 +261,15 @@ class NexusDatabase internal constructor(
         const val TABLE_INDEX_OBSERVATIONS = "index_observations"
         const val TABLE_INDEX_PAGE_COMMITS = "index_page_commits"
         const val TABLE_INDEX_IDENTITY_CONFLICTS = "index_identity_conflicts"
+        const val TABLE_INDEX_SESSION_ROOTS = "index_session_roots"
+        const val TABLE_INDEX_SESSION_ACCESS = "index_session_access"
+        const val TABLE_INDEX_SESSION_ACCESS_SNAPSHOTS = "index_session_access_snapshots"
+        const val TABLE_INDEX_DIRECTORY_WORK = "index_directory_work"
+        const val TABLE_INDEX_DIRECTORY_DISCOVERIES = "index_directory_discoveries"
+        const val TABLE_INDEX_DIRECTORY_EDGE_EVENTS = "index_directory_edge_events"
+        const val TABLE_INDEX_PAGE_ATTEMPTS = "index_page_attempts"
+        const val MAX_BUSY_RETRIES = 2
+        const val BUSY_RETRY_DELAY_MILLIS = 20L
 
         const val CREATE_STORAGE_SOURCES_V1 = """
             CREATE TABLE storage_sources (
@@ -361,5 +534,513 @@ class NexusDatabase internal constructor(
             ON index_identity_conflicts(session_id, generation)
             """,
         )
+
+        val SCHEMA4_DDL_STATEMENTS = listOf(
+            "ALTER TABLE index_sessions ADD COLUMN fencing_token INTEGER",
+            "ALTER TABLE index_sessions ADD COLUMN owner_id TEXT",
+            "ALTER TABLE index_sessions ADD COLUMN lease_expires_at_epoch_millis INTEGER",
+            "ALTER TABLE index_sessions ADD COLUMN reconciliation_result TEXT",
+            "ALTER TABLE index_source_runtime ADD COLUMN fencing_token INTEGER",
+            "ALTER TABLE index_page_commits ADD COLUMN attempt_id TEXT",
+            "ALTER TABLE index_page_commits ADD COLUMN work_id TEXT",
+            "ALTER TABLE index_page_commits ADD COLUMN enumeration_id TEXT",
+            "ALTER TABLE index_page_commits ADD COLUMN input_token TEXT",
+            "ALTER TABLE index_page_commits ADD COLUMN input_token_version INTEGER",
+            "ALTER TABLE index_page_commits ADD COLUMN page_size INTEGER",
+            "ALTER TABLE index_page_commits ADD COLUMN payload_hash TEXT",
+            "ALTER TABLE index_page_commits ADD COLUMN canonical_serialization_version INTEGER",
+            "ALTER TABLE index_page_commits ADD COLUMN session_fencing_token INTEGER",
+            "ALTER TABLE index_page_commits ADD COLUMN claim_fencing_token INTEGER",
+            "ALTER TABLE index_page_commits ADD COLUMN access_revision INTEGER",
+            "ALTER TABLE index_observations ADD COLUMN attempt_id TEXT",
+            "ALTER TABLE index_observations ADD COLUMN work_id TEXT",
+            "ALTER TABLE index_observations ADD COLUMN enumeration_id TEXT",
+            """
+            CREATE TABLE index_session_roots (
+                session_id TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                root_directory_key TEXT,
+                root_identity_kind TEXT,
+                provider_directory_id TEXT,
+                volume_id TEXT,
+                requested_access_scope TEXT NOT NULL,
+                identity_schema_version INTEGER NOT NULL,
+                directory_schema_version INTEGER NOT NULL,
+                session_schema_version INTEGER NOT NULL,
+                PRIMARY KEY (session_id, generation)
+            )
+            """,
+            """
+            CREATE TABLE index_session_access_snapshots (
+                session_id TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                access_revision INTEGER NOT NULL,
+                access_state TEXT NOT NULL,
+                coverage_granted INTEGER NOT NULL,
+                coverage_root_directory_key TEXT,
+                coverage_requested_scope TEXT NOT NULL,
+                created_at_epoch_millis INTEGER NOT NULL,
+                PRIMARY KEY (session_id, generation, access_revision)
+            )
+            """,
+            """
+            CREATE TABLE index_session_access (
+                session_id TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                access_revision INTEGER NOT NULL,
+                PRIMARY KEY (session_id, generation)
+            )
+            """,
+            """
+            CREATE TABLE index_directory_work (
+                work_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                provider_id TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                directory_key TEXT NOT NULL,
+                root_directory_key TEXT,
+                directory_identity_kind TEXT NOT NULL,
+                provider_directory_id TEXT,
+                volume_id TEXT,
+                required_traversal INTEGER NOT NULL DEFAULT 1,
+                execution_state TEXT NOT NULL,
+                terminal_outcome TEXT,
+                enumeration_id TEXT NOT NULL,
+                terminal_enumeration_id TEXT,
+                access_revision INTEGER,
+                access_block_reason TEXT NOT NULL DEFAULT 'NONE',
+                claim_owner_id TEXT,
+                claim_lease_expires_at_epoch_millis INTEGER,
+                claim_fencing_token INTEGER NOT NULL DEFAULT 1,
+                active_attempt_id TEXT,
+                last_committed_page_index INTEGER NOT NULL DEFAULT -1,
+                terminal_page_index INTEGER,
+                resume_compatible INTEGER NOT NULL DEFAULT 1,
+                resource_limit_stop INTEGER NOT NULL DEFAULT 0,
+                failure_fatal INTEGER NOT NULL DEFAULT 0,
+                consistency_class TEXT NOT NULL DEFAULT 'UNKNOWN',
+                reconciliation_eligible INTEGER NOT NULL DEFAULT 0,
+                scope_proven INTEGER NOT NULL DEFAULT 0,
+                created_at_epoch_millis INTEGER NOT NULL,
+                updated_at_epoch_millis INTEGER NOT NULL,
+                UNIQUE (session_id, generation, directory_key)
+            )
+            """,
+            """
+            CREATE INDEX index_directory_work_session
+            ON index_directory_work(session_id, generation, required_traversal)
+            """,
+            """
+            CREATE TABLE index_directory_discoveries (
+                discovery_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                parent_work_id TEXT,
+                parent_directory_key TEXT NOT NULL,
+                child_directory_key TEXT,
+                child_work_id TEXT,
+                discovery_ordinal INTEGER NOT NULL,
+                created_at_epoch_millis INTEGER NOT NULL,
+                UNIQUE (session_id, generation, discovery_ordinal)
+            )
+            """,
+            """
+            CREATE TABLE index_directory_edge_events (
+                event_id TEXT PRIMARY KEY,
+                discovery_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                event_key TEXT NOT NULL,
+                event_ordinal INTEGER NOT NULL,
+                disposition TEXT NOT NULL,
+                coverage_reducing INTEGER NOT NULL,
+                created_at_epoch_millis INTEGER NOT NULL,
+                UNIQUE (discovery_id, event_key),
+                UNIQUE (session_id, generation, discovery_id, event_ordinal)
+            )
+            """,
+            """
+            CREATE TABLE index_page_attempts (
+                attempt_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                work_id TEXT NOT NULL,
+                directory_key TEXT NOT NULL,
+                enumeration_id TEXT NOT NULL,
+                page_index INTEGER NOT NULL,
+                input_token TEXT,
+                input_token_version INTEGER NOT NULL,
+                page_size INTEGER NOT NULL,
+                state TEXT NOT NULL,
+                session_fencing_token INTEGER NOT NULL,
+                claim_fencing_token INTEGER NOT NULL,
+                access_revision INTEGER NOT NULL,
+                payload_hash TEXT NOT NULL,
+                canonical_serialization_version INTEGER NOT NULL,
+                created_at_epoch_millis INTEGER NOT NULL,
+                updated_at_epoch_millis INTEGER NOT NULL
+            )
+            """,
+            """
+            CREATE UNIQUE INDEX index_page_attempts_committed_coordinates
+            ON index_page_attempts(session_id, generation, work_id, enumeration_id, page_index)
+            WHERE state = 'COMMITTED'
+            """,
+            "DROP INDEX IF EXISTS index_page_commits_coordinates",
+            """
+            CREATE UNIQUE INDEX index_page_commits_coordinates
+            ON index_page_commits(session_id, directory_key, page_index)
+            WHERE attempt_id IS NULL
+            """,
+            """
+            CREATE UNIQUE INDEX index_page_commits_attempt_coordinates
+            ON index_page_commits(session_id, generation, work_id, enumeration_id, page_index)
+            WHERE attempt_id IS NOT NULL
+            """,
+            "DROP INDEX IF EXISTS index_observations_coordinates",
+            """
+            CREATE UNIQUE INDEX index_observations_coordinates
+            ON index_observations(session_id, directory_key, page_index, row_index)
+            WHERE attempt_id IS NULL
+            """,
+            """
+            CREATE UNIQUE INDEX index_observations_attempt_coordinates
+            ON index_observations(attempt_id, row_index)
+            WHERE attempt_id IS NOT NULL
+            """,
+        )
+
+        val SCHEMA4_TRIGGER_STATEMENTS = listOf(
+            """
+            CREATE TRIGGER index_sessions_running_insert_guard
+            BEFORE INSERT ON index_sessions
+            WHEN NEW.state = 'RUNNING' AND (
+                NEW.fencing_token IS NULL OR NEW.owner_id IS NULL OR
+                NEW.lease_expires_at_epoch_millis IS NULL
+            )
+            BEGIN SELECT RAISE(ABORT, 'unfenced RUNNING session'); END
+            """,
+            """
+            CREATE TRIGGER index_sessions_running_update_guard
+            BEFORE UPDATE OF state, fencing_token, owner_id, lease_expires_at_epoch_millis
+            ON index_sessions
+            WHEN NEW.state = 'RUNNING' AND (
+                NEW.fencing_token IS NULL OR NEW.owner_id IS NULL OR
+                NEW.lease_expires_at_epoch_millis IS NULL
+            )
+            BEGIN SELECT RAISE(ABORT, 'unfenced RUNNING session'); END
+            """,
+            """
+            CREATE TRIGGER index_sessions_nonrunning_clear_guard
+            BEFORE UPDATE OF state, owner_id, lease_expires_at_epoch_millis ON index_sessions
+            WHEN NEW.state != 'RUNNING' AND (
+                NEW.owner_id IS NOT NULL OR NEW.lease_expires_at_epoch_millis IS NOT NULL
+            )
+            BEGIN SELECT RAISE(ABORT, 'non-RUNNING session retains ownership'); END
+            """,
+            """
+            CREATE TRIGGER index_sessions_identity_immutable
+            BEFORE UPDATE OF session_id, provider_id, source_id, generation ON index_sessions
+            WHEN OLD.session_id IS NOT NEW.session_id OR OLD.provider_id IS NOT NEW.provider_id OR
+                OLD.source_id IS NOT NEW.source_id OR OLD.generation IS NOT NEW.generation
+            BEGIN SELECT RAISE(ABORT, 'session identity is immutable'); END
+            """,
+            """
+            CREATE TRIGGER index_sessions_immutable_delete
+            BEFORE DELETE ON index_sessions
+            BEGIN SELECT RAISE(ABORT, 'session history is append-only'); END
+            """,
+            """
+            CREATE TRIGGER index_sessions_scope_immutable
+            BEFORE UPDATE OF access_scope ON index_sessions
+            WHEN OLD.access_scope IS NOT NEW.access_scope
+            BEGIN SELECT RAISE(ABORT, 'requested scope is immutable'); END
+            """,
+            """
+            CREATE TRIGGER index_sessions_insert_conflict_guard
+            BEFORE INSERT ON index_sessions
+            WHEN EXISTS(SELECT 1 FROM index_sessions WHERE session_id = NEW.session_id) OR
+                (NEW.state = 'RUNNING' AND EXISTS(
+                    SELECT 1 FROM index_sessions WHERE provider_id = NEW.provider_id
+                    AND source_id = NEW.source_id AND state = 'RUNNING'
+                ))
+            BEGIN SELECT RAISE(ABORT, 'session insert conflict'); END
+            """,
+            """
+            CREATE TRIGGER index_source_runtime_insert_conflict_guard
+            BEFORE INSERT ON index_source_runtime
+            WHEN EXISTS(
+                SELECT 1 FROM index_source_runtime WHERE provider_id = NEW.provider_id
+                AND source_id = NEW.source_id
+            )
+            BEGIN SELECT RAISE(ABORT, 'runtime insert conflict'); END
+            """,
+            """
+            CREATE TRIGGER index_session_roots_insert_conflict_guard
+            BEFORE INSERT ON index_session_roots
+            WHEN EXISTS(
+                SELECT 1 FROM index_session_roots WHERE session_id = NEW.session_id
+                AND generation = NEW.generation
+            )
+            BEGIN SELECT RAISE(ABORT, 'requested root insert conflict'); END
+            """,
+            """
+            CREATE TRIGGER index_session_roots_immutable_update
+            BEFORE UPDATE ON index_session_roots
+            BEGIN SELECT RAISE(ABORT, 'requested root is immutable'); END
+            """,
+            """
+            CREATE TRIGGER index_session_roots_immutable_delete
+            BEFORE DELETE ON index_session_roots
+            BEGIN SELECT RAISE(ABORT, 'requested root is immutable'); END
+            """,
+            """
+            CREATE TRIGGER index_session_access_insert_conflict_guard
+            BEFORE INSERT ON index_session_access
+            WHEN EXISTS(
+                SELECT 1 FROM index_session_access WHERE session_id = NEW.session_id
+                AND generation = NEW.generation
+            )
+            BEGIN SELECT RAISE(ABORT, 'access pointer insert conflict'); END
+            """,
+            """
+            CREATE TRIGGER index_session_access_immutable_delete
+            BEFORE DELETE ON index_session_access
+            BEGIN SELECT RAISE(ABORT, 'access pointer is append-only'); END
+            """,
+            """
+            CREATE TRIGGER index_session_access_snapshots_insert_conflict_guard
+            BEFORE INSERT ON index_session_access_snapshots
+            WHEN EXISTS(
+                SELECT 1 FROM index_session_access_snapshots WHERE session_id = NEW.session_id
+                AND generation = NEW.generation AND access_revision = NEW.access_revision
+            )
+            BEGIN SELECT RAISE(ABORT, 'access snapshot insert conflict'); END
+            """,
+            """
+            CREATE TRIGGER index_directory_work_insert_conflict_guard
+            BEFORE INSERT ON index_directory_work
+            WHEN EXISTS(SELECT 1 FROM index_directory_work WHERE work_id = NEW.work_id) OR
+                EXISTS(
+                    SELECT 1 FROM index_directory_work WHERE session_id = NEW.session_id
+                    AND generation = NEW.generation AND directory_key = NEW.directory_key
+                )
+            BEGIN SELECT RAISE(ABORT, 'directory work insert conflict'); END
+            """,
+            """
+            CREATE TRIGGER index_directory_work_identity_immutable
+            BEFORE UPDATE OF work_id, session_id, generation, provider_id, source_id,
+                directory_key, root_directory_key, required_traversal ON index_directory_work
+            WHEN OLD.work_id IS NOT NEW.work_id OR OLD.session_id IS NOT NEW.session_id OR
+                OLD.generation IS NOT NEW.generation OR OLD.provider_id IS NOT NEW.provider_id OR
+                OLD.source_id IS NOT NEW.source_id OR OLD.directory_key IS NOT NEW.directory_key OR
+                OLD.root_directory_key IS NOT NEW.root_directory_key OR
+                OLD.required_traversal IS NOT NEW.required_traversal
+            BEGIN SELECT RAISE(ABORT, 'required work identity is immutable'); END
+            """,
+            """
+            CREATE TRIGGER index_directory_work_immutable_delete
+            BEFORE DELETE ON index_directory_work
+            BEGIN SELECT RAISE(ABORT, 'required work history is append-only'); END
+            """,
+            """
+            CREATE TRIGGER index_directory_discoveries_insert_conflict_guard
+            BEFORE INSERT ON index_directory_discoveries
+            WHEN EXISTS(SELECT 1 FROM index_directory_discoveries WHERE discovery_id = NEW.discovery_id) OR
+                EXISTS(
+                    SELECT 1 FROM index_directory_discoveries WHERE session_id = NEW.session_id
+                    AND generation = NEW.generation AND discovery_ordinal = NEW.discovery_ordinal
+                )
+            BEGIN SELECT RAISE(ABORT, 'discovery insert conflict'); END
+            """,
+            """
+            CREATE TRIGGER index_directory_edge_events_insert_conflict_guard
+            BEFORE INSERT ON index_directory_edge_events
+            WHEN EXISTS(SELECT 1 FROM index_directory_edge_events WHERE event_id = NEW.event_id) OR
+                EXISTS(
+                    SELECT 1 FROM index_directory_edge_events WHERE discovery_id = NEW.discovery_id
+                    AND event_key = NEW.event_key
+                ) OR EXISTS(
+                    SELECT 1 FROM index_directory_edge_events WHERE session_id = NEW.session_id
+                    AND generation = NEW.generation AND discovery_id = NEW.discovery_id
+                    AND event_ordinal = NEW.event_ordinal
+                )
+            BEGIN SELECT RAISE(ABORT, 'discovery event insert conflict'); END
+            """,
+            """
+            CREATE TRIGGER index_directory_discoveries_immutable_update
+            BEFORE UPDATE ON index_directory_discoveries
+            BEGIN SELECT RAISE(ABORT, 'discovery history is append-only'); END
+            """,
+            """
+            CREATE TRIGGER index_directory_discoveries_immutable_delete
+            BEFORE DELETE ON index_directory_discoveries
+            BEGIN SELECT RAISE(ABORT, 'discovery history is append-only'); END
+            """,
+            """
+            CREATE TRIGGER index_directory_edge_events_immutable_update
+            BEFORE UPDATE ON index_directory_edge_events
+            BEGIN SELECT RAISE(ABORT, 'discovery events are append-only'); END
+            """,
+            """
+            CREATE TRIGGER index_directory_edge_events_immutable_delete
+            BEFORE DELETE ON index_directory_edge_events
+            BEGIN SELECT RAISE(ABORT, 'discovery events are append-only'); END
+            """,
+            """
+            CREATE TRIGGER index_page_attempts_insert_conflict_guard
+            BEFORE INSERT ON index_page_attempts
+            WHEN EXISTS(SELECT 1 FROM index_page_attempts WHERE attempt_id = NEW.attempt_id) OR
+                (NEW.state = 'COMMITTED' AND EXISTS(
+                    SELECT 1 FROM index_page_attempts WHERE session_id = NEW.session_id
+                    AND generation = NEW.generation AND work_id = NEW.work_id
+                    AND enumeration_id = NEW.enumeration_id AND page_index = NEW.page_index
+                    AND state = 'COMMITTED'
+                ))
+            BEGIN SELECT RAISE(ABORT, 'page attempt insert conflict'); END
+            """,
+            """
+            CREATE TRIGGER index_page_commits_attempt_binding_guard
+            BEFORE INSERT ON index_page_commits
+            WHEN NEW.attempt_id IS NOT NULL AND NOT EXISTS(
+                SELECT 1 FROM index_page_attempts a
+                WHERE a.attempt_id = NEW.attempt_id
+                AND a.session_id = NEW.session_id
+                AND a.generation = NEW.generation
+                AND a.work_id = NEW.work_id
+                AND a.directory_key = NEW.directory_key
+                AND a.enumeration_id = NEW.enumeration_id
+                AND a.page_index = NEW.page_index
+                AND a.input_token IS NEW.page_token
+                AND a.input_token_version = NEW.token_version
+                AND a.page_size = NEW.page_size
+                AND a.payload_hash = NEW.payload_hash
+                AND a.canonical_serialization_version = NEW.canonical_serialization_version
+                AND a.session_fencing_token = NEW.session_fencing_token
+                AND a.claim_fencing_token = NEW.claim_fencing_token
+                AND a.access_revision = NEW.access_revision
+            )
+            BEGIN SELECT RAISE(ABORT, 'page commit attempt mismatch'); END
+            """,
+            """
+            CREATE TRIGGER index_page_commits_insert_conflict_guard
+            BEFORE INSERT ON index_page_commits
+            WHEN EXISTS(SELECT 1 FROM index_page_commits WHERE commit_id = NEW.commit_id) OR
+                (NEW.attempt_id IS NULL AND EXISTS(
+                    SELECT 1 FROM index_page_commits WHERE session_id = NEW.session_id
+                    AND directory_key = NEW.directory_key AND page_index = NEW.page_index
+                    AND attempt_id IS NULL
+                )) OR (NEW.attempt_id IS NOT NULL AND EXISTS(
+                    SELECT 1 FROM index_page_commits WHERE session_id = NEW.session_id
+                    AND generation = NEW.generation AND work_id = NEW.work_id
+                    AND enumeration_id = NEW.enumeration_id AND page_index = NEW.page_index
+                    AND attempt_id IS NOT NULL
+                ))
+            BEGIN SELECT RAISE(ABORT, 'page commit insert conflict'); END
+            """,
+            """
+            CREATE TRIGGER index_observations_insert_conflict_guard
+            BEFORE INSERT ON index_observations
+            WHEN EXISTS(SELECT 1 FROM index_observations WHERE observation_id = NEW.observation_id) OR
+                (NEW.attempt_id IS NULL AND EXISTS(
+                    SELECT 1 FROM index_observations WHERE session_id = NEW.session_id
+                    AND directory_key = NEW.directory_key AND page_index = NEW.page_index
+                    AND row_index = NEW.row_index AND attempt_id IS NULL
+                )) OR (NEW.attempt_id IS NOT NULL AND EXISTS(
+                    SELECT 1 FROM index_observations WHERE attempt_id = NEW.attempt_id
+                    AND row_index = NEW.row_index
+                ))
+            BEGIN SELECT RAISE(ABORT, 'observation insert conflict'); END
+            """,
+            """
+            CREATE TRIGGER index_page_attempts_identity_immutable
+            BEFORE UPDATE OF attempt_id, session_id, generation, work_id, directory_key, enumeration_id,
+                page_index, input_token, input_token_version, page_size, payload_hash,
+                canonical_serialization_version, session_fencing_token, claim_fencing_token,
+                access_revision ON index_page_attempts
+            WHEN OLD.attempt_id IS NOT NEW.attempt_id OR
+                OLD.session_id IS NOT NEW.session_id OR OLD.generation IS NOT NEW.generation OR
+                OLD.work_id IS NOT NEW.work_id OR OLD.directory_key IS NOT NEW.directory_key OR
+                OLD.enumeration_id IS NOT NEW.enumeration_id OR OLD.page_index IS NOT NEW.page_index OR
+                OLD.input_token IS NOT NEW.input_token OR
+                OLD.input_token_version IS NOT NEW.input_token_version OR
+                OLD.page_size IS NOT NEW.page_size OR OLD.payload_hash IS NOT NEW.payload_hash OR
+                OLD.canonical_serialization_version IS NOT NEW.canonical_serialization_version OR
+                OLD.session_fencing_token IS NOT NEW.session_fencing_token OR
+                OLD.claim_fencing_token IS NOT NEW.claim_fencing_token OR
+                OLD.access_revision IS NOT NEW.access_revision
+            BEGIN SELECT RAISE(ABORT, 'page attempt identity is immutable'); END
+            """,
+            """
+            CREATE TRIGGER index_page_attempts_committed_immutable
+            BEFORE UPDATE ON index_page_attempts
+            WHEN OLD.state = 'COMMITTED'
+            BEGIN SELECT RAISE(ABORT, 'committed attempt is immutable'); END
+            """,
+            """
+            CREATE TRIGGER index_page_attempts_immutable_delete
+            BEFORE DELETE ON index_page_attempts
+            BEGIN SELECT RAISE(ABORT, 'page attempts are append-only'); END
+            """,
+            """
+            CREATE TRIGGER index_page_commits_immutable_update
+            BEFORE UPDATE ON index_page_commits
+            BEGIN SELECT RAISE(ABORT, 'page commits are append-only'); END
+            """,
+            """
+            CREATE TRIGGER index_page_commits_immutable_delete
+            BEFORE DELETE ON index_page_commits
+            BEGIN SELECT RAISE(ABORT, 'page commits are append-only'); END
+            """,
+            """
+            CREATE TRIGGER index_observations_immutable_update
+            BEFORE UPDATE ON index_observations
+            BEGIN SELECT RAISE(ABORT, 'observations are append-only'); END
+            """,
+            """
+            CREATE TRIGGER index_observations_immutable_delete
+            BEFORE DELETE ON index_observations
+            BEGIN SELECT RAISE(ABORT, 'observations are append-only'); END
+            """,
+            """
+            CREATE TRIGGER index_session_access_snapshots_immutable_update
+            BEFORE UPDATE ON index_session_access_snapshots
+            BEGIN SELECT RAISE(ABORT, 'access snapshots are append-only'); END
+            """,
+            """
+            CREATE TRIGGER index_session_access_snapshots_immutable_delete
+            BEFORE DELETE ON index_session_access_snapshots
+            BEGIN SELECT RAISE(ABORT, 'access snapshots are append-only'); END
+            """,
+        )
     }
+
+    private data class LegacySession(
+        val sessionId: String,
+        val providerId: String,
+        val sourceId: String,
+        val generation: Long,
+        val state: String,
+        val failureReason: String?,
+        val completedAt: Long?,
+    )
 }
+
+internal fun databaseNowMs(db: SQLiteDatabase): Long = db.rawQuery(
+    "SELECT CAST(strftime('%s', 'now') AS INTEGER) * 1000",
+    null,
+).use { cursor ->
+    if (!cursor.moveToFirst()) throw SQLiteException("Database clock unavailable")
+    cursor.getLong(0)
+}
+
+private fun isBusy(error: SQLiteException): Boolean {
+    val message = error.message?.lowercase().orEmpty()
+    return "busy" in message || "locked" in message
+}
+
+private fun countRawDb(db: SQLiteDatabase, sql: String, args: Array<out String?>): Int =
+    db.rawQuery(sql, args).use { cursor ->
+        if (cursor.moveToFirst()) cursor.getInt(0) else 0
+    }

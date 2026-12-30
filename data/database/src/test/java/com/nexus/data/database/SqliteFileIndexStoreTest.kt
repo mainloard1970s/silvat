@@ -17,6 +17,7 @@ import com.nexus.core.models.IndexFailureReason
 import com.nexus.core.models.IndexItemMetadata
 import com.nexus.core.models.IndexObservation
 import com.nexus.core.models.IndexSchemaVersions
+import com.nexus.core.models.IndexSession
 import com.nexus.core.models.IndexSessionState
 import com.nexus.core.models.MetadataField
 import com.nexus.core.models.StorageSourceAccessState
@@ -27,10 +28,13 @@ import com.nexus.core.storageapi.CancelIndexSessionRequest
 import com.nexus.core.storageapi.CompleteIndexSessionRequest
 import com.nexus.core.storageapi.DirectoryCompletion
 import com.nexus.core.storageapi.FileIndexException
+import com.nexus.core.storageapi.FailIndexSessionRequest
 import com.nexus.core.storageapi.IndexPageCommit
 import com.nexus.core.storageapi.RegisterDirectoryRequest
 import com.nexus.core.storageapi.ResumeIndexSessionRequest
 import com.nexus.core.storageapi.StartIndexSessionRequest
+import com.nexus.core.storageapi.IndexWriteOwnership
+import com.nexus.core.storageapi.RefreshAccessSnapshotRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -78,7 +82,7 @@ class SqliteFileIndexStoreTest {
             runBlocking { store.startSession(startRequest()) }
         }
 
-        store.cancelSession(CancelIndexSessionRequest(first.sessionId, first.generation))
+        store.cancelSession(CancelIndexSessionRequest(first.sessionId, first.generation).withOwnership(first))
         val second = startSession()
         assertEquals(2L, second.generation)
         assertNotEquals(first.sessionId, second.sessionId)
@@ -196,7 +200,9 @@ class SqliteFileIndexStoreTest {
     fun identityCollisionIsPreservedAsConflict() = runBlocking {
         val session = startSession()
         val original = observation("original", documentId = "document-one")
-        store.commitPage(commit(session, session, observations = listOf(original)))
+        store.commitPage(
+            commit(session, session, observations = listOf(original), nextPageToken = "next"),
+        )
         val conflicting = observation(
             id = "conflicting",
             documentId = "document-two",
@@ -208,7 +214,7 @@ class SqliteFileIndexStoreTest {
                 sessionForGeneration = session,
                 observations = listOf(conflicting),
                 pageIndex = 1,
-                pageToken = null,
+                pageToken = "next",
                 commitId = "conflict-commit",
             ),
         )
@@ -240,9 +246,9 @@ class SqliteFileIndexStoreTest {
                 directory = root,
                 pageIndex = 0,
                 enumerationQuality = DirectoryEnumerationQuality.COMPLETE_FLOW,
-            ),
+            ).withOwnership(first),
         )
-        store.completeSession(CompleteIndexSessionRequest(first.sessionId, first.generation))
+        store.completeSession(CompleteIndexSessionRequest(first.sessionId, first.generation).withOwnership(first))
 
         val interrupted = startSession()
         store.commitPage(commit(interrupted, interrupted, observations = emptyList()))
@@ -253,10 +259,10 @@ class SqliteFileIndexStoreTest {
                 directory = root,
                 pageIndex = 0,
                 enumerationQuality = DirectoryEnumerationQuality.INTERRUPTED,
-            ),
+            ).withOwnership(interrupted),
         )
         val partial = store.completeSession(
-            CompleteIndexSessionRequest(interrupted.sessionId, interrupted.generation),
+            CompleteIndexSessionRequest(interrupted.sessionId, interrupted.generation).withOwnership(interrupted),
         )
         assertFalse(partial.reconciled)
         assertEquals(0, staleCount())
@@ -270,10 +276,10 @@ class SqliteFileIndexStoreTest {
                 directory = root,
                 pageIndex = 0,
                 enumerationQuality = DirectoryEnumerationQuality.COMPLETE_FLOW,
-            ),
+            ).withOwnership(complete),
         )
         val finished = store.completeSession(
-            CompleteIndexSessionRequest(complete.sessionId, complete.generation),
+            CompleteIndexSessionRequest(complete.sessionId, complete.generation).withOwnership(complete),
         )
         assertTrue(finished.reconciled)
         assertEquals(1, finished.staleCandidates)
@@ -292,9 +298,9 @@ class SqliteFileIndexStoreTest {
                 directory = root,
                 pageIndex = 0,
                 enumerationQuality = DirectoryEnumerationQuality.COMPLETE_FLOW,
-            ),
+            ).withOwnership(first),
         )
-        store.completeSession(CompleteIndexSessionRequest(first.sessionId, first.generation))
+        store.completeSession(CompleteIndexSessionRequest(first.sessionId, first.generation).withOwnership(first))
 
         val second = startSession()
         val otherDirectory = DirectoryIdentity.providerDirectory(
@@ -304,7 +310,7 @@ class SqliteFileIndexStoreTest {
             providerDirectoryId = "other-directory",
         )
         store.registerDirectory(
-            RegisterDirectoryRequest(second.sessionId, second.generation, otherDirectory),
+            RegisterDirectoryRequest(second.sessionId, second.generation, otherDirectory).withOwnership(second),
         )
         val moved = observation(
             id = "move-second",
@@ -327,7 +333,7 @@ class SqliteFileIndexStoreTest {
                 directory = otherDirectory,
                 pageIndex = 0,
                 enumerationQuality = DirectoryEnumerationQuality.COMPLETE_FLOW,
-            ),
+            ).withOwnership(second),
         )
         store.commitPage(
             commit(
@@ -344,10 +350,10 @@ class SqliteFileIndexStoreTest {
                 directory = root,
                 pageIndex = 0,
                 enumerationQuality = DirectoryEnumerationQuality.COMPLETE_FLOW,
-            ),
+            ).withOwnership(second),
         )
         val result = store.completeSession(
-            CompleteIndexSessionRequest(second.sessionId, second.generation),
+            CompleteIndexSessionRequest(second.sessionId, second.generation).withOwnership(second),
         )
 
         assertTrue(result.reconciled)
@@ -388,9 +394,9 @@ class SqliteFileIndexStoreTest {
                 directory = root,
                 pageIndex = 0,
                 enumerationQuality = DirectoryEnumerationQuality.COMPLETE_FLOW,
-            ),
+            ).withOwnership(session),
         )
-        store.completeSession(CompleteIndexSessionRequest(session.sessionId, session.generation))
+        store.completeSession(CompleteIndexSessionRequest(session.sessionId, session.generation).withOwnership(session))
         val after = store.coverage(PROVIDER, SOURCE)
         assertEquals(CoverageAccessScope.SELECTED, after.accessScope)
         assertTrue(after.partiallyAccessible)
@@ -408,12 +414,16 @@ class SqliteFileIndexStoreTest {
                 nextPageToken = "resume-token",
             ),
         )
-        store.cancelSession(CancelIndexSessionRequest(session.sessionId, session.generation))
+        val cancelled = store.cancelSession(
+            CancelIndexSessionRequest(session.sessionId, session.generation).withOwnership(session),
+        )
         database.close()
         database = NexusDatabase(context, TEST_DATABASE)
         store = newStore()
 
-        val resumed = store.resumeSession(ResumeIndexSessionRequest(session.sessionId))
+        val resumed = store.resumeSession(
+            ResumeIndexSessionRequest(session.sessionId, expectedOwnership = cancelled.ownership),
+        )
         assertEquals(session.sessionId, resumed.sessionId)
         assertEquals(session.generation, resumed.generation)
         assertEquals(1, count("index_sessions"))
@@ -448,9 +458,9 @@ class SqliteFileIndexStoreTest {
                 directory = root,
                 pageIndex = 0,
                 enumerationQuality = DirectoryEnumerationQuality.COMPLETE_FLOW,
-            ),
+            ).withOwnership(first),
         )
-        store.completeSession(CompleteIndexSessionRequest(first.sessionId, first.generation))
+        store.completeSession(CompleteIndexSessionRequest(first.sessionId, first.generation).withOwnership(first))
 
         val second = startSession()
         store.commitPage(commit(second, second, observations = emptyList()))
@@ -462,10 +472,10 @@ class SqliteFileIndexStoreTest {
                 pageIndex = 0,
                 enumerationQuality = DirectoryEnumerationQuality.COMPLETE_FLOW,
                 mutationObserved = true,
-            ),
+            ).withOwnership(second),
         )
         val result = store.completeSession(
-            CompleteIndexSessionRequest(second.sessionId, second.generation),
+            CompleteIndexSessionRequest(second.sessionId, second.generation).withOwnership(second),
         )
 
         assertFalse(result.reconciled)
@@ -489,7 +499,9 @@ class SqliteFileIndexStoreTest {
             ),
         )
         val resume = committed.session.resumeState!!
-        store.cancelSession(CancelIndexSessionRequest(session.sessionId, session.generation))
+        val cancelled = store.cancelSession(
+            CancelIndexSessionRequest(session.sessionId, session.generation).withOwnership(session),
+        )
         val otherDirectory = DirectoryIdentity.providerDirectory(
             providerId = PROVIDER,
             sourceId = SOURCE,
@@ -500,14 +512,14 @@ class SqliteFileIndexStoreTest {
         assertThrows(FileIndexException.IncompatibleResume::class.java) {
             runBlocking {
                 store.resumeSession(
-                    ResumeIndexSessionRequest(session.sessionId, resumeState = resume.copy(directory = otherDirectory)),
+                    ResumeIndexSessionRequest(session.sessionId, expectedOwnership = cancelled.ownership, resumeState = resume.copy(directory = otherDirectory)),
                 )
             }
         }
         assertThrows(FileIndexException.IncompatibleResume::class.java) {
             runBlocking {
                 store.resumeSession(
-                    ResumeIndexSessionRequest(session.sessionId, resumeState = resume.copy(tokenVersion = 2)),
+                    ResumeIndexSessionRequest(session.sessionId, expectedOwnership = cancelled.ownership, resumeState = resume.copy(tokenVersion = 2)),
                 )
             }
         }
@@ -516,6 +528,7 @@ class SqliteFileIndexStoreTest {
                 store.resumeSession(
                     ResumeIndexSessionRequest(
                         session.sessionId,
+                        expectedOwnership = cancelled.ownership,
                         resumeState = resume.copy(schemaVersions = resume.schemaVersions.copy(identity = 99)),
                     ),
                 )
@@ -523,7 +536,7 @@ class SqliteFileIndexStoreTest {
         }
 
         val resumed = store.resumeSession(
-            ResumeIndexSessionRequest(session.sessionId, resumeState = resume),
+            ResumeIndexSessionRequest(session.sessionId, expectedOwnership = cancelled.ownership, resumeState = resume),
         )
         assertEquals(session.generation, resumed.generation)
         assertEquals(1, count("index_sessions"))
@@ -533,7 +546,9 @@ class SqliteFileIndexStoreTest {
     fun duplicateObservationWithChangedMetadataBecomesConflict() = runBlocking {
         val session = startSession()
         val original = observation("duplicate")
-        store.commitPage(commit(session, session, observations = listOf(original)))
+        store.commitPage(
+            commit(session, session, observations = listOf(original), nextPageToken = "next"),
+        )
         val changed = original.copy(
             metadata = original.metadata.copy(displayName = "changed-name"),
         )
@@ -543,6 +558,7 @@ class SqliteFileIndexStoreTest {
                 sessionForGeneration = session,
                 observations = listOf(changed),
                 pageIndex = 1,
+                pageToken = "next",
                 commitId = "changed-duplicate",
             ),
         )
@@ -601,9 +617,9 @@ class SqliteFileIndexStoreTest {
                 directory = root,
                 pageIndex = 0,
                 enumerationQuality = DirectoryEnumerationQuality.COMPLETE_FLOW,
-            ),
+            ).withOwnership(first),
         )
-        store.completeSession(CompleteIndexSessionRequest(first.sessionId, first.generation))
+        store.completeSession(CompleteIndexSessionRequest(first.sessionId, first.generation).withOwnership(first))
 
         assertThrows(FileIndexException.InvalidState::class.java) {
             runBlocking { store.resumeSession(ResumeIndexSessionRequest(first.sessionId)) }
@@ -620,21 +636,61 @@ class SqliteFileIndexStoreTest {
             ),
         )
 
-        store.failSession(
+        val failed = store.failSession(
             com.nexus.core.storageapi.FailIndexSessionRequest(
                 sessionId = second.sessionId,
                 generation = second.generation,
                 reason = IndexFailureReason.PERMISSION_REVOKED,
-            ),
+            ).withOwnership(second),
         )
         assertThrows(FileIndexException.IncompatibleResume::class.java) {
-            runBlocking { store.resumeSession(ResumeIndexSessionRequest(second.sessionId)) }
+            runBlocking {
+                store.resumeSession(
+                    ResumeIndexSessionRequest(second.sessionId, expectedOwnership = failed.ownership),
+                )
+            }
         }
         val resumed = store.resumeSession(
-            ResumeIndexSessionRequest(second.sessionId, accessRevalidated = true),
+            ResumeIndexSessionRequest(
+                second.sessionId,
+                accessRevalidated = true,
+                expectedOwnership = failed.ownership,
+            ),
         )
         assertEquals(IndexSessionState.RUNNING, resumed.state)
     }
+
+    private fun IndexSession.writeOwnership(): IndexWriteOwnership {
+        val current = ownership!!
+        return IndexWriteOwnership(
+            sessionFencingToken = current.fencingToken,
+            ownerId = current.ownerId!!,
+        )
+    }
+
+    private fun initialAccess(session: IndexSession) = RefreshAccessSnapshotRequest(
+        sessionId = session.sessionId,
+        expectedOwnership = session.ownership!!,
+        accessState = StorageSourceAccessState.ACCESSIBLE,
+        coverageGranted = true,
+        coverageRootDirectoryKey = session.currentDirectoryKey,
+        coverageRequestedScope = session.accessScope,
+    )
+
+    private fun RegisterDirectoryRequest.withOwnership(session: IndexSession) =
+        copy(ownership = session.writeOwnership())
+
+    private fun DirectoryCompletion.withOwnership(session: IndexSession) =
+        copy(ownership = session.writeOwnership())
+
+    private fun CompleteIndexSessionRequest.withOwnership(session: IndexSession) =
+        copy(ownership = session.writeOwnership())
+
+    private fun CancelIndexSessionRequest.withOwnership(session: IndexSession) =
+        copy(ownership = session.writeOwnership())
+
+    private fun FailIndexSessionRequest.withOwnership(session: IndexSession) =
+        copy(ownership = session.writeOwnership())
 
     private fun newStore() = SqliteFileIndexStore(
         database,
@@ -655,7 +711,10 @@ class SqliteFileIndexStoreTest {
 
     private fun startSession(
         accessScope: CoverageAccessScope = CoverageAccessScope.UNKNOWN,
-    ) = runBlocking { store.startSession(startRequest(accessScope)) }
+    ): IndexSession {
+        val session = runBlocking { store.startSession(startRequest(accessScope)) }
+        return runBlocking { store.refreshAccessSnapshot(initialAccess(session)) }
+    }
 
     private fun observation(
         id: String,
@@ -727,6 +786,7 @@ class SqliteFileIndexStoreTest {
         pageToken = pageToken,
         nextPageToken = nextPageToken,
         tokenVersion = 1,
+        ownership = sessionForGeneration.writeOwnership(),
     )
 
     private fun count(table: String): Int = countWhere(table, null)

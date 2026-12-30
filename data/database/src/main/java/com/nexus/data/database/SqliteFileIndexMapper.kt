@@ -28,6 +28,7 @@ import com.nexus.core.models.IndexResumeState
 import com.nexus.core.models.IndexSchemaVersions
 import com.nexus.core.models.IndexSession
 import com.nexus.core.models.IndexSessionKind
+import com.nexus.core.models.IndexSessionOwnership
 import com.nexus.core.models.IndexSessionState
 import com.nexus.core.models.MetadataField
 
@@ -75,6 +76,9 @@ internal object SqliteFileIndexMapper {
     const val IDENTITY_SCHEMA_VERSION = "identity_schema_version"
     const val DIRECTORY_SCHEMA_VERSION = "directory_schema_version"
     const val SESSION_SCHEMA_VERSION = "session_schema_version"
+    const val FENCING_TOKEN = "fencing_token"
+    const val OWNER_ID = "owner_id"
+    const val LEASE_EXPIRES_AT = "lease_expires_at_epoch_millis"
     const val DIRECTORY_IDENTITY_KIND = "directory_identity_kind"
     const val PROVIDER_DIRECTORY_ID = "provider_directory_id"
     const val VOLUME_ID = "volume_id"
@@ -183,6 +187,19 @@ internal object SqliteFileIndexMapper {
         put(SESSION_SCHEMA_VERSION, session.schemaVersions.session)
     }
 
+    fun ownershipValues(session: IndexSession): ContentValues = ContentValues().apply {
+        val ownership = session.ownership
+        if (ownership == null) {
+            putNull(FENCING_TOKEN)
+            putNull(OWNER_ID)
+            putNull(LEASE_EXPIRES_AT)
+        } else {
+            put(FENCING_TOKEN, ownership.fencingToken)
+            putNullable(OWNER_ID, ownership.ownerId)
+            putNullable(LEASE_EXPIRES_AT, ownership.leaseExpiresAtEpochMillis)
+        }
+    }
+
     fun sessionFromCursor(cursor: Cursor): IndexSession {
         val providerId = cursor.string(PROVIDER_ID)
         val sourceId = cursor.string(SOURCE_ID)
@@ -248,6 +265,7 @@ internal object SqliteFileIndexMapper {
                 directory = cursor.int(DIRECTORY_SCHEMA_VERSION),
                 session = cursor.int(SESSION_SCHEMA_VERSION),
             ),
+            ownership = readOwnership(cursor),
         )
     }
 
@@ -555,6 +573,22 @@ internal object SqliteFileIndexMapper {
             reason = IndexConflictReason.valueOf(cursor.string(REASON)),
             createdAtEpochMillis = cursor.long(CREATED_AT),
             state = IndexConflictState.valueOf(cursor.string(STATE)),
+        )
+    }
+
+    private fun readOwnership(cursor: Cursor): IndexSessionOwnership? {
+        val fenceIndex = cursor.getColumnIndex(FENCING_TOKEN)
+        if (fenceIndex < 0 || cursor.isNull(fenceIndex)) return null
+        val ownerIndex = cursor.getColumnIndex(OWNER_ID)
+        val leaseIndex = cursor.getColumnIndex(LEASE_EXPIRES_AT)
+        return IndexSessionOwnership(
+            fencingToken = cursor.getLong(fenceIndex),
+            ownerId = if (ownerIndex < 0 || cursor.isNull(ownerIndex)) null else cursor.getString(ownerIndex),
+            leaseExpiresAtEpochMillis = if (leaseIndex < 0 || cursor.isNull(leaseIndex)) {
+                null
+            } else {
+                cursor.getLong(leaseIndex)
+            },
         )
     }
 

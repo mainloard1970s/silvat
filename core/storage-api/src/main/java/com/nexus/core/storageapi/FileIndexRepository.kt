@@ -10,6 +10,7 @@ import com.nexus.core.models.IndexIdentityConflict
 import com.nexus.core.models.IndexFailureReason
 import com.nexus.core.models.IndexObservation
 import com.nexus.core.models.IndexResumeState
+import com.nexus.core.models.IndexSessionOwnership
 import com.nexus.core.models.IndexSchemaVersions
 import com.nexus.core.models.IndexSession
 import com.nexus.core.models.IndexSessionKind
@@ -55,10 +56,14 @@ data class StartIndexSessionRequest(
     val accessScope: CoverageAccessScope = CoverageAccessScope.UNKNOWN,
     val rootDirectory: DirectoryIdentity? = null,
     val schemaVersions: IndexSchemaVersions = IndexSchemaVersions(),
+    val ownerId: String? = null,
+    val leaseDurationMillis: Long = DEFAULT_INDEX_LEASE_DURATION_MILLIS,
 ) {
     init {
         require(providerId.isNotBlank())
         require(sourceId.isNotBlank())
+        require(ownerId == null || ownerId.isNotBlank())
+        require(leaseDurationMillis > 0)
         rootDirectory?.let { directory ->
             require(directory.providerId == providerId)
             require(directory.sourceId == sourceId)
@@ -71,6 +76,7 @@ data class ResumeIndexSessionRequest(
     val sessionId: String,
     val accessRevalidated: Boolean = false,
     val resumeState: IndexResumeState? = null,
+    val expectedOwnership: IndexSessionOwnership? = null,
 ) {
     init {
         require(sessionId.isNotBlank())
@@ -81,6 +87,7 @@ data class RegisterDirectoryRequest(
     val sessionId: String,
     val generation: Long,
     val directory: DirectoryIdentity,
+    val ownership: IndexWriteOwnership? = null,
 ) {
     init {
         require(sessionId.isNotBlank())
@@ -100,6 +107,8 @@ data class IndexPageCommit(
     val nextPageToken: String?,
     val tokenVersion: Int,
     val schemaVersions: IndexSchemaVersions = IndexSchemaVersions(),
+    val pageSize: Int = DEFAULT_INDEX_PAGE_SIZE,
+    val ownership: IndexWriteOwnership? = null,
 ) {
     init {
         require(commitId.isNotBlank())
@@ -107,6 +116,7 @@ data class IndexPageCommit(
         require(generation > 0)
         require(pageIndex >= 0)
         require(tokenVersion > 0)
+        require(pageSize > 0)
         require(directory.resumeCompatible)
         require(observations.map { it.rowIndex }.distinct().size == observations.size)
         observations.forEach { observation ->
@@ -123,18 +133,24 @@ data class DirectoryCompletion(
     val enumerationQuality: DirectoryEnumerationQuality,
     val mutationObserved: Boolean = false,
     val failureReason: IndexFailureReason? = null,
+    val ownership: IndexWriteOwnership? = null,
+    val consistencyClass: String = "OFFSET_UNVERIFIED",
+    val reconciliationEligible: Boolean = false,
 ) {
     init {
         require(sessionId.isNotBlank())
         require(generation > 0)
         require(pageIndex >= 0)
         require(directory.resumeCompatible)
+        require(consistencyClass in CONSISTENCY_CLASSES)
+        require(!reconciliationEligible || consistencyClass == "SNAPSHOT_GUARANTEED")
     }
 }
 
 data class CompleteIndexSessionRequest(
     val sessionId: String,
     val generation: Long,
+    val ownership: IndexWriteOwnership? = null,
 ) {
     init {
         require(sessionId.isNotBlank())
@@ -145,6 +161,7 @@ data class CompleteIndexSessionRequest(
 data class CancelIndexSessionRequest(
     val sessionId: String,
     val generation: Long,
+    val ownership: IndexWriteOwnership? = null,
 ) {
     init {
         require(sessionId.isNotBlank())
@@ -156,6 +173,7 @@ data class FailIndexSessionRequest(
     val sessionId: String,
     val generation: Long,
     val reason: IndexFailureReason,
+    val ownership: IndexWriteOwnership? = null,
 ) {
     init {
         require(sessionId.isNotBlank())
