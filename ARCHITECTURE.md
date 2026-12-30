@@ -29,8 +29,8 @@ engines, and everything depends only on `core` modules. No module ever depends o
 
 - `core:storage-api` defines provider-independent contracts over opaque `StorageUri` values and
   suspend streaming `StorageInputStream`/`StorageOutputStream`, never raw filesystem paths.
-- `storage:saf`: Storage Access Framework implementation for user-selected documents/trees,
-  including persistable URI permission handling where supported.
+- `storage:saf`: implemented SAF provider using `ContentResolver` and `DocumentsContract` for
+  user-selected document trees and individual documents, including explicit grant lifecycle.
 - `storage:media-store`: MediaStore implementation for media collections.
 - `storage:*` modules implement `core:storage-api` contracts and depend only on `core` modules.
 
@@ -66,7 +66,9 @@ engines, and everything depends only on `core` modules. No module ever depends o
 
 - SAF and MediaStore are abstracted behind `core:storage-api`; callers never assume paths.
 - User-granted URI permissions are persisted with `ContentResolver.takePersistableUriPermission`
-  when the provider supports it (`FLAG_GRANT_PERSISTABLE_URI_PERMISSION`).
+  only when the picker result includes `FLAG_GRANT_PERSISTABLE_URI_PERMISSION`, and only for the
+  read/write modes actually granted. Persisted grants are restored from
+  `ContentResolver.persistedUriPermissions` and released when a source is explicitly removed.
 - `MANAGE_EXTERNAL_STORAGE` is **never** requested by default. Any future use requires an
   explicit product decision and Play Store justification.
 - App-private data of other applications is off-limits by design.
@@ -98,7 +100,9 @@ engines, and everything depends only on `core` modules. No module ever depends o
 - `StorageProvider` provides metadata queries, paginated `Flow<DirectoryPage>` listing with opaque
   resume tokens, streaming reads, and accessibility checks.
 - Write, create, rename, and delete have default typed `UnsupportedOperation` failures. Providers
-  override only operations they support and declare them in `supportedOperations`.
+  override only operations they support and declare them in `supportedOperations`. `openWrite`
+  accepts `WriteMode.REPLACE` (may truncate) or `WriteMode.APPEND`; the legacy no-mode overload
+  retains replace semantics.
 - `ProviderOperation` describes provider-level support; `FileCapabilities` describes item-level
   support. They are intentionally separate.
 
@@ -128,6 +132,54 @@ engines, and everything depends only on `core` modules. No module ever depends o
 - Unit tests verify real behavior: identity stability, unknown metadata, chunked streaming,
   pagination/resume, capability enforcement, typed error mapping, preserved write causes,
   unsupported default operations, and cancellation propagation.
+
+## SAF provider
+
+### Sources and grants
+
+- `SafPermissionManager` creates `ACTION_OPEN_DOCUMENT_TREE` and `ACTION_OPEN_DOCUMENT` picker
+  intents. It never uses `ACTION_GET_CONTENT` or requests `MANAGE_EXTERNAL_STORAGE`.
+- `SafSourceRegistration` records the stable source ID, selected tree/document URI, source kind,
+  actually granted modes, persistence state, and registration/persisted time when available.
+- Persistence requires both the picker’s persistable flag and at least one granted mode. Removal
+  releases only a persisted grant with its granted modes; restoration reads actual persisted
+  permissions rather than trusting a URI string.
+
+### URI mapping and access scope
+
+- `SafUriMapper` uses `DocumentsContract` document/tree ID and URI-builder APIs. A tree URI is
+  converted to its root **document** URI and is never treated as an ordinary file. Handles are
+  canonicalized to the registered tree/document URI before provider access. Individual document
+  grants are restricted to that exact document; tree grants are restricted to the root and
+  descendants verified with `DocumentsContract.isChildDocument`.
+- Created and renamed documents are re-queried when possible; a provider-reported document type
+  that contradicts the requested create operation is rejected.
+- SAF does not reliably expose a volume ID, so SAF handles currently use `volumeId = null`.
+  No content URI is converted to a guessed filesystem path.
+
+### Metadata, capabilities, and pagination
+
+- Metadata and child queries use the API 26+ `Bundle` query overload and close cursors
+  deterministically. Directory status comes from `DocumentsContract.Document.MIME_TYPE_DIR`;
+  unknown values remain unknown. `FLAG_SUPPORTS_WRITE`, `FLAG_SUPPORTS_DELETE`,
+  `FLAG_SUPPORTS_RENAME`, and `FLAG_DIR_SUPPORTS_CREATE` drive capability enforcement when present.
+- Directory listing uses a bounded `pageSize` cursor strategy, not provider-side paging. Resume
+  tokens contain a source ID, directory hash, offset, and checksum; they contain no raw document
+  URI/ID and are rejected when malformed or incompatible.
+- There is no snapshot consistency guarantee. Deleted or renamed entries can shift offsets between
+  pages, causing duplicates or skips; stale offsets yield an empty page. File contents are never
+  read during listing. Rows without a usable MIME type produce an explicit error rather than an
+  invented directory value.
+
+### Streams and testing limitations
+
+- `WriteMode.REPLACE` maps to SAF mode `w` and may truncate; `APPEND` maps to `wa`. Streams use IO
+  dispatchers, preserve cancellation, and close flush/release resources without promising atomic
+  commits. Partial destination content is possible after failure or cancellation.
+- Robolectric tests use a real `DocumentsProvider` test double for URI, cursor, stream, and document
+  command behavior. No emulator or real third-party document provider was available, so device and
+  provider-specific compatibility remain unverified. High-level `DocumentsContract` helpers can
+  collapse some failures to `null`/`false`; these are mapped explicitly to typed errors.
 
 ## Dependency injection
 

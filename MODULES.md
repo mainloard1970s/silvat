@@ -14,7 +14,7 @@ All modules apply the shared configuration in `gradle/shared/android-config.grad
 | `core:storage-api` | `com.nexus.core.storageapi` | Provider contracts, streaming, errors, and fake provider tests | Implemented (contracts + unit tests) |
 | `data:database` | `com.nexus.data.database` | Room database and operation journal | Empty skeleton |
 | `data:repositories` | `com.nexus.data.repositories` | Repository implementations | Empty skeleton |
-| `storage:saf` | `com.nexus.storage.saf` | SAF storage provider | Empty skeleton |
+| `storage:saf` | `com.nexus.storage.saf` | SAF provider, grant lifecycle, and Robolectric tests | Implemented |
 | `storage:media-store` | `com.nexus.storage.mediastore` | MediaStore provider | Empty skeleton |
 | `engines:scanner` | `com.nexus.engines.scanner` | File indexing and metadata scan | Empty skeleton |
 | `engines:hashing` | `com.nexus.engines.hashing` | Streaming content signatures | Empty skeleton |
@@ -31,8 +31,10 @@ All modules apply the shared configuration in `gradle/shared/android-config.grad
 
 - `app` → `features:dashboard`
 - `core:storage-api` → `core:models` and `kotlinx-coroutines-core`
-- JUnit is test-only in `core:models` and `core:storage-api`
+- `storage:saf` → `core:models`, `core:storage-api`, and `kotlinx-coroutines-core`
+- JUnit is test-only in `core:models`, `core:storage-api`, and `storage:saf`; Robolectric is
+  test-only in `storage:saf` for Android API and `DocumentsProvider` tests
 - Compose/AndroidX dependencies remain in `app` and `features:dashboard`
 
-All other modules intentionally have no inter-module dependencies yet. Dependencies are added
+Remaining modules intentionally have no inter-module dependencies yet. Dependencies are added
 with implementation work, following the rules in [ARCHITECTURE.md](ARCHITECTURE.md).

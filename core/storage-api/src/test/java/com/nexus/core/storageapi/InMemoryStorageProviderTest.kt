@@ -104,6 +104,20 @@ class InMemoryStorageProviderTest {
     }
 
     @Test
+    fun appendModePreservesExistingContent() {
+        val provider = newProvider()
+        val handle = createFile(provider)
+
+        runBlocking {
+            write(provider, handle, "base".toByteArray())
+            provider.openWrite(handle, WriteMode.APPEND).use { output ->
+                output.write("-appended".toByteArray())
+            }
+            assertArrayEquals("base-appended".toByteArray(), read(provider, handle))
+        }
+    }
+
+    @Test
     fun directoryListingSupportsPaginationAndResume() {
         val provider = newProvider()
 

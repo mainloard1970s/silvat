@@ -44,7 +44,15 @@ interface StorageProvider {
 
     suspend fun openRead(handle: FileHandle): StorageInputStream
 
+    /** Backward-compatible replace write. New callers should choose [WriteMode] explicitly. */
     suspend fun openWrite(handle: FileHandle): StorageOutputStream =
+        openWrite(handle, WriteMode.REPLACE)
+
+    /**
+     * Opens a streaming write with explicit destination semantics. [WriteMode.REPLACE] may
+     * truncate existing content; [WriteMode.APPEND] appends. Neither mode is atomic.
+     */
+    suspend fun openWrite(handle: FileHandle, mode: WriteMode): StorageOutputStream =
         throw StorageException.UnsupportedOperation(ProviderOperation.WRITE, handle)
 
     suspend fun createFile(

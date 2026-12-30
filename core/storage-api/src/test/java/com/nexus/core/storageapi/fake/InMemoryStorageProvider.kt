@@ -12,6 +12,7 @@ import com.nexus.core.storageapi.StorageException
 import com.nexus.core.storageapi.StorageInputStream
 import com.nexus.core.storageapi.StorageOutputStream
 import com.nexus.core.storageapi.StorageProvider
+import com.nexus.core.storageapi.WriteMode
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -122,7 +123,7 @@ class InMemoryStorageProvider(
         return FakeStorageInputStream(node.handle, node.content?.copyOf() ?: ByteArray(0))
     }
 
-    override suspend fun openWrite(handle: FileHandle): StorageOutputStream {
+    override suspend fun openWrite(handle: FileHandle, mode: WriteMode): StorageOutputStream {
         requireOperation(ProviderOperation.WRITE, handle)
         val node = requireNode(handle)
         checkAccess(node)
@@ -130,7 +131,7 @@ class InMemoryStorageProvider(
         if (node.handle.isDirectory) {
             throw StorageException.InvalidHandle(handle, "Cannot open a directory for writing")
         }
-        return FakeStorageOutputStream(node)
+        return FakeStorageOutputStream(node, mode)
     }
 
     override suspend fun createFile(
@@ -370,8 +371,11 @@ class InMemoryStorageProvider(
 
     private inner class FakeStorageOutputStream(
         private val node: Node,
+        mode: WriteMode,
     ) : StorageOutputStream {
-        private val buffer = ByteArrayOutputStream()
+        private val buffer = ByteArrayOutputStream().apply {
+            if (mode == WriteMode.APPEND) node.content?.let { write(it) }
+        }
         private var closed = false
         private var failed = false
 
