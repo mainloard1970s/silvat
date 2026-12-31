@@ -115,6 +115,7 @@ internal object SqliteFileIndexMapper {
     const val LAST_SESSION_GENERATION = "last_session_generation"
     const val RECONCILIATION_SESSION_ID = "reconciliation_session_id"
     const val RECONCILIATION_GENERATION = "reconciliation_generation"
+    const val RECONCILIATION_PROOF_ID = "reconciliation_proof_id"
     const val PAGE_INDEX = "page_index"
     const val PAGE_TOKEN = "page_token"
     const val ROW_INDEX = "row_index"
@@ -367,6 +368,7 @@ internal object SqliteFileIndexMapper {
         put(LAST_SESSION_GENERATION, file.lastSessionGeneration)
         putNullable(RECONCILIATION_SESSION_ID, file.reconciliationSessionId)
         put(RECONCILIATION_GENERATION, file.reconciliationGeneration)
+        putNullable(RECONCILIATION_PROOF_ID, file.reconciliationProofId)
     }
 
     fun fileFromCursor(cursor: Cursor): IndexedFile {
@@ -438,6 +440,9 @@ internal object SqliteFileIndexMapper {
             lastSessionGeneration = cursor.long(LAST_SESSION_GENERATION),
             reconciliationSessionId = cursor.nullableString(RECONCILIATION_SESSION_ID),
             reconciliationGeneration = cursor.long(RECONCILIATION_GENERATION),
+            reconciliationProofId = cursor.getColumnIndex(RECONCILIATION_PROOF_ID).let { index ->
+                if (index < 0 || cursor.isNull(index)) null else cursor.getString(index)
+            },
         )
     }
 

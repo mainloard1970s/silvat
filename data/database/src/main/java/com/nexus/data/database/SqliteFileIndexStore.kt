@@ -417,7 +417,7 @@ class SqliteFileIndexStore(
             null,
             schema4PageCommitValues(commit, prepared, now),
         )
-        markAttemptCommittedDb(db, prepared.attemptId)
+        markAttemptCommittedDb(db, session, commit, prepared)
         val directoryState = if (existingDirectory == null ||
             existingDirectory.sessionId != session.sessionId ||
             existingDirectory.generation != session.generation
@@ -497,6 +497,11 @@ class SqliteFileIndexStore(
         if (commit.directory.schemaVersion != session.schemaVersions.directory) {
             throw FileIndexException.InvalidDirectoryIdentity("directory schema version mismatch")
         }
+        if (commit.observations.map { it.rowIndex }.toSet().size != commit.observations.size ||
+            commit.observations.map { it.observationId }.toSet().size != commit.observations.size
+        ) {
+            throw FileIndexException.IdentityConflict("duplicate observation coordinates")
+        }
         commit.observations.forEach { observation ->
             if (observation.identity.schemaVersion != session.schemaVersions.identity ||
                 observation.parentDirectory.schemaVersion != session.schemaVersions.directory ||
@@ -527,14 +532,26 @@ class SqliteFileIndexStore(
         val databaseNow = databaseNowMs(db)
         if (row.canonicalSerializationVersion == LEGACY_CANONICAL_METADATA_PAGE_SERIALIZATION_VERSION ||
             row.canonicalSerializationVersion != CANONICAL_METADATA_PAGE_SERIALIZATION_VERSION ||
-            attempt.state != "COMMITTED" || attempt.sessionFencingToken != row.sessionFencingToken ||
+            attempt.state != "COMMITTED" || attempt.sessionId != row.sessionId ||
+            attempt.generation != row.generation || attempt.workId != row.workId ||
+            attempt.directoryKey != row.directoryKey || attempt.enumerationId != row.enumerationId ||
+            attempt.pageIndex != row.pageIndex ||
+            attempt.sessionFencingToken != row.sessionFencingToken ||
             attempt.claimFencingToken != row.claimFencingToken || attempt.accessRevision != row.accessRevision ||
+            row.workId != work.workId || row.enumerationId != work.enumerationId ||
+            row.directoryIdentityKind != work.directoryIdentityKind ||
+            row.providerDirectoryId != work.providerDirectoryId || row.volumeId != work.volumeId ||
+            row.directorySchemaVersion != work.directorySchemaVersion ||
+            attempt.directoryIdentityKind != work.directoryIdentityKind ||
+            attempt.providerDirectoryId != work.providerDirectoryId ||
+            attempt.volumeId != work.volumeId || attempt.directorySchemaVersion != work.directorySchemaVersion ||
             ownership.sessionFencingToken != row.sessionFencingToken ||
             ownership.claimFencingToken != row.claimFencingToken ||
             ownership.attemptId != attemptId || ownership.accessRevision != row.accessRevision ||
             row.accessRevision != access.revision || work.claimFence != row.claimFencingToken ||
             work.claimOwnerId != ownership.ownerId || work.claimLease == null ||
             databaseNow >= work.claimLease || work.accessRevision != access.revision ||
+            (work.activeAttemptId != null && work.activeAttemptId != attemptId) ||
             !work.scopeProven || work.directoryKey != access.rootDirectoryKey ||
             work.rootDirectoryKey != access.rootDirectoryKey
         ) {
@@ -708,22 +725,47 @@ class SqliteFileIndexStore(
     ): IndexSessionCompletionResult {
         val existing = findSessionDb(db, completion.sessionId)
         if (existing?.state == IndexSessionState.COMPLETED && existing.generation == completion.generation) {
-            val storedResult = db.rawQuery(
-                "SELECT reconciliation_result FROM index_sessions WHERE session_id = ? AND generation = ?",
+            val stored = db.rawQuery(
+                "SELECT reconciliation_result, reconciliation_proof_id FROM index_sessions " +
+                    "WHERE session_id = ? AND generation = ?",
                 arrayOf(existing.sessionId, existing.generation.toString()),
             ).use { cursor ->
-                cursor.moveToFirst() && !cursor.isNull(0) && cursor.getString(0) == "COMPLETED"
+                if (!cursor.moveToFirst()) null else {
+                    val result = if (cursor.isNull(0)) null else cursor.getString(0)
+                    val proofId = if (cursor.isNull(1)) null else cursor.getString(1)
+                    result to proofId
+                }
             }
-            val reconciled = storedResult && try {
-                strictReconciliationEligibleDb(
-                    db,
-                    existing,
-                    requireCurrentAccessDb(db, existing),
-                )
+            val storedResult = stored?.first
+            val storedProofId = stored?.second
+            if (storedResult != "COMPLETED" || storedProofId == null) {
+                return IndexSessionCompletionResult(existing, false, existing.progress.itemsStale)
+            }
+            val proof = findReconciliationProofDb(db, existing.sessionId, existing.generation)
+            if (proof == null || proof.proofId != storedProofId ||
+                (completion.reconciliationProofId != null &&
+                    completion.reconciliationProofId != storedProofId)
+            ) {
+                return IndexSessionCompletionResult(existing, false, existing.progress.itemsStale)
+            }
+            validateReconciliationReplayOwnershipDb(db, existing, proof, completion.ownership)
+            val reconciled = try {
+                val access = requireCurrentAccessDb(db, existing)
+                proof.result == "COMPLETED" && proof.accessRevision == access.revision &&
+                    proof.rootDirectoryKey == access.rootDirectoryKey &&
+                    proof.requestedScope == access.requestedScope &&
+                    strictReconciliationEligibleDb(db, existing, access)
             } catch (_: FileIndexException.IncompatibleResume) {
                 false
+            } catch (_: IllegalArgumentException) {
+                false
             }
-            return IndexSessionCompletionResult(existing, reconciled, existing.progress.itemsStale)
+            return IndexSessionCompletionResult(
+                existing,
+                reconciled,
+                existing.progress.itemsStale,
+                if (reconciled) storedProofId else null,
+            )
         }
         val session = activeSessionForWriteDb(db, completion.sessionId, completion.generation, completion.ownership)
         val states = directoryStatesForSessionDb(db, session)
@@ -765,7 +807,18 @@ class SqliteFileIndexStore(
             )
             return IndexSessionCompletionResult(transitioned, false, 0)
         }
-        val staleCandidates = reconcileCompletedDirectoriesDb(db, session, states, now)
+        val access = requireCurrentAccessDb(db, session)
+        val newFence = nextFenceDb(db, session.providerId, session.sourceId)
+        val proofId = idGenerator()
+        insertReconciliationProofDb(db, session, access, newFence, proofId)
+        val staleCandidates = reconcileCompletedDirectoriesDb(
+            db,
+            session,
+            states,
+            now,
+            proofId,
+            applyChanges = false,
+        )
         val updated = session.copy(
             state = IndexSessionState.COMPLETED,
             completedAtEpochMillis = now,
@@ -780,8 +833,11 @@ class SqliteFileIndexStore(
             session,
             updated,
             reconciliationResult = "COMPLETED",
+            reconciliationProofId = proofId,
+            newFenceOverride = newFence,
         )
-        return IndexSessionCompletionResult(transitioned, true, staleCandidates)
+        reconcileCompletedDirectoriesDb(db, session, states, now, proofId, applyChanges = true)
+        return IndexSessionCompletionResult(transitioned, true, staleCandidates, proofId)
     }
 
     private fun cancelSession(
@@ -882,6 +938,7 @@ class SqliteFileIndexStore(
                     lastSessionGeneration = session.generation,
                     reconciliationSessionId = null,
                     reconciliationGeneration = 0,
+                    reconciliationProofId = null,
                 )
                 upsertFileDb(db, updatedFile)
                 insertObservationDb(
@@ -966,6 +1023,8 @@ class SqliteFileIndexStore(
         session: IndexSession,
         states: List<DirectoryIndexState>,
         now: Long,
+        reconciliationProofId: String,
+        applyChanges: Boolean = true,
     ): Int {
         if (states.isEmpty()) return 0
         val keys = states.map { it.directory.directoryKey!! }
@@ -992,14 +1051,17 @@ class SqliteFileIndexStore(
         args += session.sessionId
         args += session.generation.toString()
         val count = countRawDb(db, "SELECT COUNT(*) FROM indexed_files WHERE $selection", args.toTypedArray())
+        if (!applyChanges) return count
         if (count > 0) {
             val updateArgs = mutableListOf<String?>()
             updateArgs += session.sessionId
             updateArgs += session.generation.toString()
+            updateArgs += reconciliationProofId
             updateArgs += args
             db.execSQL(
                 "UPDATE indexed_files SET lifecycle_state = 'STALE_CANDIDATE', " +
-                    "reconciliation_session_id = ?, reconciliation_generation = ? WHERE $selection",
+                    "reconciliation_session_id = ?, reconciliation_generation = ?, " +
+                    "reconciliation_proof_id = ? WHERE $selection",
                 updateArgs.toTypedArray(),
             )
         }
@@ -1052,16 +1114,20 @@ class SqliteFileIndexStore(
 
     private fun coverageDb(db: SQLiteDatabase, providerId: String, sourceId: String): IndexCoverage {
         val descriptorState = sourceAccessStateDb(db, providerId, sourceId)
+        val descriptorLastCheck = sourceDescriptorLastCheckDb(db, providerId, sourceId)
         val latestSession = latestSessionDb(db, providerId, sourceId)
         val scope = latestSession?.accessScope ?: CoverageAccessScope.UNKNOWN
         val root = latestSession?.let { findRootDb(db, it) }
         val currentAccess = latestSession?.let { session ->
             db.rawQuery(
                 "SELECT s.access_state, s.coverage_granted, s.coverage_root_directory_key, " +
-                    "s.coverage_requested_scope FROM index_session_access p " +
+                    "s.coverage_requested_scope, s.created_at_epoch_millis FROM index_session_access p " +
                     "LEFT JOIN index_session_access_snapshots s ON s.session_id = p.session_id " +
                     "AND s.generation = p.generation AND s.access_revision = p.access_revision " +
-                    "WHERE p.session_id = ? AND p.generation = ?",
+                    "WHERE p.session_id = ? AND p.generation = ? " +
+                    "AND p.access_revision = (SELECT MAX(latest.access_revision) " +
+                    "FROM index_session_access_snapshots latest " +
+                    "WHERE latest.session_id = p.session_id AND latest.generation = p.generation)",
                 arrayOf(session.sessionId, session.generation.toString()),
             ).use { cursor ->
                 if (!cursor.moveToFirst()) {
@@ -1072,46 +1138,57 @@ class SqliteFileIndexStore(
                         coverageGranted = !cursor.isNull(1) && cursor.getInt(1) == 1,
                         coverageRootDirectoryKey = if (cursor.isNull(2)) null else cursor.getString(2),
                         coverageRequestedScope = if (cursor.isNull(3)) "" else cursor.getString(3),
+                        createdAtEpochMillis = if (cursor.isNull(4)) null else cursor.getLong(4),
                     )
                 }
             }
         }
+        val descriptorNonAccessible = descriptorState != null &&
+            descriptorState != StorageSourceAccessState.ACCESSIBLE
         val accessAuthorized = latestSession != null && root != null && currentAccess != null &&
+            !descriptorNonAccessible &&
             currentAccess.accessState == StorageSourceAccessState.ACCESSIBLE.name &&
             currentAccess.coverageGranted &&
             currentAccess.coverageRootDirectoryKey == root.rootDirectoryKey &&
             currentAccess.coverageRequestedScope == root.requestedAccessScope &&
             root.requestedAccessScope == latestSession.accessScope.name
-        val currentState = if (latestSession == null) {
-            descriptorState
-        } else {
-            currentAccess?.accessState?.let {
-                if (it.isEmpty()) null else StorageSourceAccessState.valueOf(it)
-            }
+        val scanState = currentAccess?.accessState?.let {
+            if (it.isEmpty()) null else StorageSourceAccessState.valueOf(it)
+        }
+        val currentState = when {
+            descriptorNonAccessible -> descriptorState
+            descriptorState == StorageSourceAccessState.ACCESSIBLE && descriptorLastCheck != null &&
+                (currentAccess?.createdAtEpochMillis?.let { descriptorLastCheck >= it } != false) -> descriptorState
+            scanState != null -> scanState
+            else -> descriptorState
         }
         fun directoryCount(extra: String = ""): Int {
             val session = latestSession ?: return 0
+            val requestedRoot = root?.rootDirectoryKey ?: return 0
             return countRawDb(
                 db,
-                "SELECT COUNT(*) FROM directory_index_states " +
-                    "WHERE session_id = ? AND generation = ? $extra",
-                arrayOf(session.sessionId, session.generation.toString()),
+                "SELECT COUNT(*) FROM directory_index_states d " +
+                    "JOIN index_directory_work w ON w.session_id = d.session_id " +
+                    "AND w.generation = d.generation AND w.directory_key = d.directory_key " +
+                    "WHERE d.session_id = ? AND d.generation = ? " +
+                    "AND w.root_directory_key = ? AND w.scope_proven = 1 $extra",
+                arrayOf(session.sessionId, session.generation.toString(), requestedRoot),
             )
         }
         val discovered = directoryCount()
-        val enumerated = directoryCount("AND state = 'FULLY_SCANNED'")
+        val enumerated = directoryCount("AND d.state = 'FULLY_SCANNED'")
         val inaccessible = directoryCount(
-            "AND state IN ('TEMPORARILY_INACCESSIBLE', 'PERMISSION_REVOKED', 'FAILED', 'NEEDS_REVALIDATION')",
+            "AND d.state IN ('TEMPORARILY_INACCESSIBLE', 'PERMISSION_REVOKED', 'FAILED', 'NEEDS_REVALIDATION')",
         )
-        val temporarilyUnavailableDirectories = directoryCount("AND state = 'TEMPORARILY_INACCESSIBLE'")
-        val unvisited = directoryCount("AND state = 'NOT_SCANNED'")
+        val temporarilyUnavailableDirectories = directoryCount("AND d.state = 'TEMPORARILY_INACCESSIBLE'")
+        val unvisited = directoryCount("AND d.state = 'NOT_SCANNED'")
         val rootEnumerated = latestSession?.let { session ->
             root?.rootDirectoryKey?.let { key ->
                 countRawDb(
                     db,
-                    "SELECT COUNT(*) FROM directory_index_states " +
-                        "WHERE session_id = ? AND generation = ? AND directory_key = ? " +
-                        "AND state = 'FULLY_SCANNED'",
+                    "SELECT COUNT(*) FROM directory_index_states d " +
+                        "WHERE d.session_id = ? AND d.generation = ? AND d.directory_key = ? " +
+                        "AND d.state = 'FULLY_SCANNED'",
                     arrayOf(session.sessionId, session.generation.toString(), key),
                 )
             }
@@ -1119,8 +1196,12 @@ class SqliteFileIndexStore(
         val observed = latestSession?.let { session ->
             countRawDb(
                 db,
-                "SELECT COUNT(*) FROM index_observations WHERE session_id = ? AND generation = ?",
-                arrayOf(session.sessionId, session.generation.toString()),
+                "SELECT COUNT(*) FROM index_observations o " +
+                    "JOIN index_directory_work w ON w.session_id = o.session_id " +
+                    "AND w.generation = o.generation AND w.directory_key = o.directory_key " +
+                    "WHERE o.session_id = ? AND o.generation = ? " +
+                    "AND w.root_directory_key = ? AND w.scope_proven = 1",
+                arrayOf(session.sessionId, session.generation.toString(), root?.rootDirectoryKey),
             )
         } ?: 0
         val files = countDb(
@@ -1139,6 +1220,7 @@ class SqliteFileIndexStore(
             scope == CoverageAccessScope.SINGLE_DOCUMENT ||
             scope == CoverageAccessScope.TREE_SUBTREE
         val temporarilyUnavailable = currentState == StorageSourceAccessState.TEMPORARILY_UNAVAILABLE ||
+            descriptorState == StorageSourceAccessState.TEMPORARILY_UNAVAILABLE ||
             temporarilyUnavailableDirectories > 0
         val unvisitedState = when {
             temporarilyUnavailable -> UnvisitedAreaState.TEMPORARILY_UNAVAILABLE
@@ -1153,7 +1235,7 @@ class SqliteFileIndexStore(
             accessScope = scope,
             sourceRegistered = descriptorState != null,
             sourceAccessible = currentState == StorageSourceAccessState.ACCESSIBLE &&
-                (latestSession == null || accessAuthorized),
+                !descriptorNonAccessible && (latestSession == null || accessAuthorized),
             partiallyAccessible = partiallyAccessible,
             directoriesDiscovered = discovered,
             directoriesEnumerated = enumerated,
@@ -1164,8 +1246,13 @@ class SqliteFileIndexStore(
             unvisitedDirectoryCount = unvisited,
             temporarilyUnavailable = temporarilyUnavailable,
             unvisitedAreaState = unvisitedState,
-            scopedEnumerationComplete = accessAuthorized && rootEnumerated == 1 && discovered > 0 &&
-                enumerated == discovered && inaccessible == 0 && unvisited == 0,
+            scopedEnumerationComplete = accessAuthorized && !descriptorNonAccessible &&
+                rootEnumerated == 1 && discovered > 0 && enumerated == discovered &&
+                inaccessible == 0 && unvisited == 0,
+            scanAccessState = scanState,
+            descriptorAccessState = descriptorState,
+            currentAccessState = currentState,
+            liveAuthorizationVerified = false,
         )
     }
 
@@ -1395,6 +1482,12 @@ class SqliteFileIndexStore(
                     attemptId = cursor.nullableString("attempt_id"),
                     workId = cursor.nullableString("work_id"),
                     enumerationId = cursor.nullableString("enumeration_id"),
+                    directoryIdentityKind = cursor.nullableString("directory_identity_kind")?.let {
+                        DirectoryIdentityKind.valueOf(it)
+                    },
+                    providerDirectoryId = cursor.nullableString("provider_directory_id"),
+                    volumeId = cursor.nullableString("volume_id"),
+                    directorySchemaVersion = cursor.nullableString("directory_schema_version")?.toInt(),
                     inputToken = cursor.nullableString("input_token"),
                     inputTokenVersion = cursor.nullableString("input_token_version")?.toInt(),
                     pageSize = cursor.nullableString("page_size")?.toInt(),
@@ -1438,10 +1531,9 @@ class SqliteFileIndexStore(
                 row.payloadHash != canonicalMetadataPageHash(commit) ||
                 row.canonicalSerializationVersion != CANONICAL_METADATA_PAGE_SERIALIZATION_VERSION ||
                 ownership.sessionFencingToken != row.sessionFencingToken ||
-                (ownership.claimFencingToken != null &&
-                    ownership.claimFencingToken != row.claimFencingToken) ||
-                (ownership.attemptId != null && ownership.attemptId != row.attemptId) ||
-                (ownership.accessRevision != null && ownership.accessRevision != row.accessRevision)
+                ownership.claimFencingToken != row.claimFencingToken ||
+                ownership.attemptId != row.attemptId ||
+                ownership.accessRevision != row.accessRevision
             ) return false
         }
         val selection = if (row.attemptId == null) {
@@ -1467,8 +1559,9 @@ class SqliteFileIndexStore(
                 while (cursor.moveToNext()) add(cursor.getString(0))
             }
         }
-        if (observationIds != commit.observations.map { it.observationId }) return false
-        commit.observations.forEach { observation ->
+        val orderedObservations = commit.observations.sortedBy { it.rowIndex }
+        if (observationIds != orderedObservations.map { it.observationId }) return false
+        orderedObservations.forEach { observation ->
             val observationRow = findObservationDb(db, observation.observationId) ?: return false
             if (!observationRow.matches(commit, observation)) return false
         }
@@ -1590,6 +1683,12 @@ class SqliteFileIndexStore(
         ).use { cursor ->
             if (cursor.moveToFirst()) c.conflictFromCursor(cursor) else null
         } ?: throw FileIndexException.NotFound("identity conflict")
+        val storedProofId = db.rawQuery(
+            "SELECT acknowledgment_proof_id FROM index_identity_conflicts WHERE conflict_id = ?",
+            arrayOf(existing.conflictId),
+        ).use { cursor ->
+            if (!cursor.moveToFirst() || cursor.isNull(0)) null else cursor.getString(0)
+        }
         val session = activeSessionForWriteDb(
             db,
             existing.sessionId,
@@ -1599,11 +1698,60 @@ class SqliteFileIndexStore(
         if (existing.providerId != session.providerId || existing.sourceId != session.sourceId) {
             throw FileIndexException.StaleSession(session.sessionId)
         }
-        if (existing.state == IndexConflictState.ACKNOWLEDGED) return existing
+        val access = requireCurrentAccessDb(db, session)
+        val ownership = request.ownership
+        if (existing.state == IndexConflictState.ACKNOWLEDGED) {
+            if (storedProofId == null) {
+                throw FileIndexException.InvalidState("conflict acknowledgment proof is missing")
+            }
+            val proofExists = countRawDb(
+                db,
+                "SELECT COUNT(*) FROM index_conflict_acknowledgments WHERE conflict_id = ? " +
+                    "AND proof_id = ? AND session_id = ? AND generation = ? " +
+                    "AND session_fencing_token = ? AND owner_id = ? AND access_revision = ? " +
+                    "AND proof_version = 1",
+                arrayOf(
+                    existing.conflictId,
+                    storedProofId,
+                    session.sessionId,
+                    session.generation.toString(),
+                    session.ownership?.fencingToken.toString(),
+                    ownership.ownerId,
+                    access.revision.toString(),
+                ),
+            )
+            if (proofExists != 1) {
+                throw FileIndexException.InvalidState("conflict acknowledgment proof is invalid")
+            }
+            return existing
+        }
+        if (existing.state != IndexConflictState.OPEN || storedProofId != null) {
+            throw FileIndexException.InvalidState("identity conflict cannot be acknowledged")
+        }
+        val proofId = idGenerator()
+        db.insertOrThrow(
+            NexusDatabase.TABLE_INDEX_CONFLICT_ACKNOWLEDGMENTS,
+            null,
+            ContentValues().apply {
+                put("proof_id", proofId)
+                put("conflict_id", existing.conflictId)
+                put("session_id", session.sessionId)
+                put("generation", session.generation)
+                put("owner_id", ownership.ownerId)
+                put("session_fencing_token", session.ownership?.fencingToken)
+                put("access_revision", access.revision)
+                put("proof_version", 1)
+                put("created_at_epoch_millis", databaseNowMs(db))
+            },
+        )
         val updated = db.update(
             NexusDatabase.TABLE_INDEX_IDENTITY_CONFLICTS,
-            ContentValues().apply { put("state", IndexConflictState.ACKNOWLEDGED.name) },
-            "conflict_id = ? AND session_id = ? AND generation = ? AND state = 'OPEN'",
+            ContentValues().apply {
+                put("state", IndexConflictState.ACKNOWLEDGED.name)
+                put("acknowledgment_proof_id", proofId)
+            },
+            "conflict_id = ? AND session_id = ? AND generation = ? " +
+                "AND state = 'OPEN' AND acknowledgment_proof_id IS NULL",
             arrayOf(
                 existing.conflictId,
                 existing.sessionId,
@@ -1726,6 +1874,23 @@ class SqliteFileIndexStore(
         }
     }
 
+    private fun sourceDescriptorLastCheckDb(
+        db: SQLiteDatabase,
+        providerId: String,
+        sourceId: String,
+    ): Long? = db.query(
+        NexusDatabase.TABLE_STORAGE_SOURCES,
+        arrayOf("last_successful_access_check_epoch_millis"),
+        "provider_id = ? AND source_id = ?",
+        arrayOf(providerId, sourceId),
+        null,
+        null,
+        null,
+        "1",
+    ).use { cursor ->
+        if (!cursor.moveToFirst() || cursor.isNull(0)) null else cursor.getLong(0)
+    }
+
     private fun countDb(
         db: SQLiteDatabase,
         table: String,
@@ -1776,7 +1941,7 @@ class SqliteFileIndexStore(
             }
             if (suppliedClaim == work.claimFence &&
                 request.ownership.ownerId == work.claimOwnerId &&
-                (request.ownership.attemptId == null || request.ownership.attemptId == work.activeAttemptId)
+                (work.activeAttemptId == null || request.ownership.attemptId == work.activeAttemptId)
             ) {
                 return DirectoryWorkClaim(
                     work.workId,
@@ -1788,12 +1953,15 @@ class SqliteFileIndexStore(
             }
             throw FileIndexException.InvalidState("directory is already claimed")
         }
+        if (work.claimLease != null && databaseNow >= work.claimLease && suppliedClaim != null) {
+            throw FileIndexException.StaleSession(session.sessionId)
+        }
         val claimFence = work.claimFence + 1
         if (work.activeAttemptId != null) {
             val superseded = db.update(
                 NexusDatabase.TABLE_INDEX_PAGE_ATTEMPTS,
                 ContentValues().apply { put("state", "SUPERSEDED") },
-                "attempt_id = ? AND state IN ('CREATED', 'RUNNING', 'RECEIVED')",
+                "attempt_id = ? AND state IN ('CREATED', 'RUNNING', 'RECEIVED', 'PREPARED')",
                 arrayOf(work.activeAttemptId),
             )
             if (superseded != 1) throw FileIndexException.StaleSession(session.sessionId)
@@ -1885,6 +2053,10 @@ class SqliteFileIndexStore(
             put("generation", session.generation)
             put("work_id", work.workId)
             put("directory_key", work.directoryKey)
+            put("directory_identity_kind", request.directory.kind.name)
+            putNullableString("provider_directory_id", request.directory.providerDirectoryId)
+            putNullableString("volume_id", request.directory.volumeId)
+            put("directory_schema_version", request.directory.schemaVersion)
             put("enumeration_id", work.enumerationId)
             put("page_index", request.pageIndex)
             putNullableString("input_token", request.inputToken)
@@ -1913,6 +2085,26 @@ class SqliteFileIndexStore(
         return requirePageAttemptDb(db, attemptId)
     }
 
+    private fun requireClaimLeaseDb(
+        db: SQLiteDatabase,
+        session: IndexSession,
+        work: WorkRow,
+        ownership: IndexWriteOwnership,
+        access: AccessContext,
+        attemptId: String? = null,
+    ): Long {
+        val databaseNow = databaseNowMs(db)
+        if (work.claimOwnerId != ownership.ownerId ||
+            work.claimFence != ownership.claimFencingToken ||
+            work.claimLease == null || databaseNow >= work.claimLease ||
+            work.accessRevision != access.revision ||
+            (attemptId != null && work.activeAttemptId != attemptId)
+        ) {
+            throw FileIndexException.StaleSession(session.sessionId)
+        }
+        return databaseNow
+    }
+
     private fun receivePageAttemptDb(
         db: SQLiteDatabase,
         request: ReceivePageAttemptRequest,
@@ -1924,21 +2116,47 @@ class SqliteFileIndexStore(
             existing.generation,
             request.ownership,
         )
+        val access = requireCurrentAccessDb(db, session)
+        val work = findWorkByIdDb(db, existing.workId)
+            ?: throw FileIndexException.StaleSession(session.sessionId)
+        val ownership = request.ownership
         if (existing.sessionFencingToken != session.ownership?.fencingToken ||
             existing.claimFencingToken != request.ownership.claimFencingToken ||
             existing.attemptId != request.ownership.attemptId ||
-            existing.state !in setOf("CREATED", "RUNNING")
+            existing.accessRevision != access.revision ||
+            existing.state !in setOf("CREATED", "RUNNING", "RECEIVED", "PREPARED") ||
+            work.sessionId != session.sessionId || work.generation != session.generation ||
+            work.directoryKey != existing.directoryKey || work.enumerationId != existing.enumerationId ||
+            work.directoryIdentityKind != existing.directoryIdentityKind ||
+            work.providerDirectoryId != existing.providerDirectoryId ||
+            work.volumeId != existing.volumeId ||
+            work.directorySchemaVersion != existing.directorySchemaVersion ||
+            work.activeAttemptId != existing.attemptId
         ) {
             throw FileIndexException.StaleSession(session.sessionId)
         }
+        val databaseNow = requireClaimLeaseDb(db, session, work, ownership, access, existing.attemptId)
         val updated = db.update(
             NexusDatabase.TABLE_INDEX_PAGE_ATTEMPTS,
             ContentValues().apply {
                 put("state", "RECEIVED")
-                put("updated_at_epoch_millis", databaseNowMs(db))
+                put("updated_at_epoch_millis", databaseNow)
             },
-            "attempt_id = ? AND state = ?",
-            arrayOf(existing.attemptId, existing.state),
+            "attempt_id = ? AND state = ? AND EXISTS (" +
+                "SELECT 1 FROM index_directory_work w WHERE w.work_id = ? " +
+                "AND w.active_attempt_id = ? AND w.claim_owner_id = ? " +
+                "AND w.claim_fencing_token = ? AND w.claim_lease_expires_at_epoch_millis > ? " +
+                "AND w.access_revision = ?)",
+            arrayOf(
+                existing.attemptId,
+                existing.state,
+                work.workId,
+                existing.attemptId,
+                ownership.ownerId,
+                ownership.claimFencingToken.toString(),
+                databaseNow.toString(),
+                access.revision.toString(),
+            ),
         )
         if (updated != 1) throw FileIndexException.StaleSession(session.sessionId)
         return requirePageAttemptDb(db, existing.attemptId)
@@ -1975,6 +2193,12 @@ class SqliteFileIndexStore(
                 canonicalSerializationVersion = cursor.getInt(
                     cursor.getColumnIndexOrThrow("canonical_serialization_version"),
                 ),
+                directoryIdentityKind = cursor.nullableString("directory_identity_kind")?.let {
+                    DirectoryIdentityKind.valueOf(it)
+                },
+                providerDirectoryId = cursor.nullableString("provider_directory_id"),
+                volumeId = cursor.nullableString("volume_id"),
+                directorySchemaVersion = cursor.nullableString("directory_schema_version")?.toInt(),
             )
         }
     }
@@ -2003,16 +2227,25 @@ class SqliteFileIndexStore(
             val attempt = requirePageAttemptDb(db, attemptId)
             if (attempt.workId != work.workId || attempt.directoryKey != key ||
                 attempt.enumerationId != work.enumerationId || attempt.pageIndex != commit.pageIndex ||
+                work.directoryIdentityKind != attempt.directoryIdentityKind ||
+                work.providerDirectoryId != attempt.providerDirectoryId ||
+                work.volumeId != attempt.volumeId || work.directorySchemaVersion != attempt.directorySchemaVersion ||
                 attempt.inputToken != commit.pageToken ||
                 attempt.inputTokenVersion != commit.tokenVersion || attempt.pageSize != commit.pageSize ||
                 attempt.sessionFencingToken != session.ownership?.fencingToken ||
                 attempt.claimFencingToken != claimFence || attempt.accessRevision != access.revision ||
                 attempt.state != "RECEIVED" || work.activeAttemptId != attemptId ||
                 work.claimFence != claimFence || work.claimOwnerId != ownership.ownerId ||
-                work.accessRevision != access.revision || attempt.payloadHash != canonicalMetadataPageHash(commit)
+                work.accessRevision != access.revision ||
+                attempt.directoryIdentityKind != commit.directory.kind ||
+                attempt.providerDirectoryId != commit.directory.providerDirectoryId ||
+                attempt.volumeId != commit.directory.volumeId ||
+                attempt.directorySchemaVersion != commit.directory.schemaVersion ||
+                attempt.payloadHash != canonicalMetadataPageHash(commit)
             ) {
                 throw FileIndexException.StaleSession(session.sessionId)
             }
+            requireClaimLeaseDb(db, session, work, ownership, access, attemptId)
             return PreparedAttempt(
                 attempt.attemptId,
                 attempt.workId,
@@ -2027,6 +2260,9 @@ class SqliteFileIndexStore(
                 attempt.claimFencingToken,
                 attempt.accessRevision,
             )
+        }
+        if (work.claimLease != null && databaseNowMs(db) >= work.claimLease) {
+            throw FileIndexException.StaleSession(session.sessionId)
         }
         val claim = claimDirectoryDb(
             db,
@@ -2098,6 +2334,10 @@ class SqliteFileIndexStore(
     ).apply {
         put("attempt_id", prepared.attemptId)
         put("work_id", prepared.workId)
+        put("directory_identity_kind", commit.directory.kind.name)
+        putNullableString("provider_directory_id", commit.directory.providerDirectoryId)
+        putNullableString("volume_id", commit.directory.volumeId)
+        put("directory_schema_version", commit.directory.schemaVersion)
         put("enumeration_id", prepared.enumerationId)
         putNullableString("input_token", prepared.inputToken)
         put("input_token_version", prepared.inputTokenVersion)
@@ -2109,17 +2349,51 @@ class SqliteFileIndexStore(
         put("access_revision", prepared.accessRevision)
     }
 
-    private fun markAttemptCommittedDb(db: SQLiteDatabase, attemptId: String) {
+    private fun markAttemptCommittedDb(
+        db: SQLiteDatabase,
+        session: IndexSession,
+        commit: IndexPageCommit,
+        prepared: PreparedAttempt,
+    ) {
+        val work = findWorkByIdDb(db, prepared.workId)
+            ?: throw FileIndexException.StaleSession(session.sessionId)
+        val ownership = commit.ownership ?: throw FileIndexException.InvalidState("ownership required")
+        val claimOwnership = ownership.copy(
+            claimFencingToken = prepared.claimFencingToken,
+            attemptId = prepared.attemptId,
+            accessRevision = prepared.accessRevision,
+        )
+        val access = requireCurrentAccessDb(db, session)
+        val databaseNow = requireClaimLeaseDb(
+            db,
+            session,
+            work,
+            claimOwnership,
+            access,
+            prepared.attemptId,
+        )
         val updated = db.update(
             NexusDatabase.TABLE_INDEX_PAGE_ATTEMPTS,
             ContentValues().apply {
                 put("state", "COMMITTED")
-                put("updated_at_epoch_millis", databaseNowMs(db))
+                put("updated_at_epoch_millis", databaseNow)
             },
-            "attempt_id = ? AND state = 'RECEIVED'",
-            arrayOf(attemptId),
+            "attempt_id = ? AND state = 'RECEIVED' AND EXISTS (" +
+                "SELECT 1 FROM index_directory_work w WHERE w.work_id = ? " +
+                "AND w.active_attempt_id = ? AND w.claim_owner_id = ? " +
+                "AND w.claim_fencing_token = ? AND w.claim_lease_expires_at_epoch_millis > ? " +
+                "AND w.access_revision = ?)",
+            arrayOf(
+                prepared.attemptId,
+                prepared.workId,
+                prepared.attemptId,
+                ownership.ownerId,
+                prepared.claimFencingToken.toString(),
+                databaseNow.toString(),
+                prepared.accessRevision.toString(),
+            ),
         )
-        if (updated != 1) throw FileIndexException.StaleSession(attemptId)
+        if (updated != 1) throw FileIndexException.StaleSession(session.sessionId)
     }
 
     private fun validatePageChainDb(
@@ -2128,6 +2402,38 @@ class SqliteFileIndexStore(
         session: IndexSession,
         prepared: PreparedAttempt,
     ) {
+        val invalidRows = countRawDb(
+            db,
+            "SELECT COUNT(*) FROM index_page_commits c " +
+                "LEFT JOIN index_page_attempts a ON a.attempt_id = c.attempt_id " +
+                "JOIN index_directory_work w ON w.work_id = c.work_id " +
+                "AND w.session_id = c.session_id AND w.generation = c.generation " +
+                "WHERE c.session_id = ? AND c.generation = ? AND c.work_id = ? " +
+                "AND c.enumeration_id = ? AND (" +
+                "c.canonical_serialization_version IS NULL OR c.canonical_serialization_version != 2 OR " +
+                "a.attempt_id IS NULL OR a.state != 'COMMITTED' OR " +
+                "a.canonical_serialization_version IS NULL OR a.canonical_serialization_version != 2 OR " +
+                "a.input_token IS NOT c.input_token OR c.input_token IS NOT c.page_token OR " +
+                "a.input_token_version != c.token_version OR a.page_size != c.page_size OR " +
+                "a.payload_hash != c.payload_hash OR a.session_fencing_token != c.session_fencing_token OR " +
+                "a.claim_fencing_token != c.claim_fencing_token OR a.access_revision != c.access_revision OR " +
+                "a.directory_identity_kind IS NOT c.directory_identity_kind OR " +
+                "a.provider_directory_id IS NOT c.provider_directory_id OR " +
+                "a.volume_id IS NOT c.volume_id OR " +
+                "a.directory_schema_version != c.directory_schema_version OR " +
+                "c.directory_identity_kind IS NOT w.directory_identity_kind OR " +
+                "c.provider_directory_id IS NOT w.provider_directory_id OR " +
+                "c.volume_id IS NOT w.volume_id OR c.directory_schema_version != w.directory_schema_version OR " +
+                "c.directory_key != w.directory_key OR " +
+                "c.session_fencing_token IS NULL OR c.claim_fencing_token IS NULL OR c.access_revision IS NULL)",
+            arrayOf(
+                session.sessionId,
+                session.generation.toString(),
+                prepared.workId,
+                prepared.enumerationId,
+            ),
+        )
+        if (invalidRows != 0) throw FileIndexException.InvalidState("incompatible page chain")
         val rows = db.rawQuery(
             "SELECT page_index, page_token, next_page_token, token_version, page_size " +
                 "FROM index_page_commits WHERE session_id = ? AND generation = ? " +
@@ -2196,8 +2502,17 @@ class SqliteFileIndexStore(
                 put("access_revision", prepared.accessRevision)
                 put("updated_at_epoch_millis", now)
             },
-            "work_id = ? AND active_attempt_id = ?",
-            arrayOf(prepared.workId, prepared.attemptId),
+            "work_id = ? AND active_attempt_id = ? AND claim_owner_id = ? " +
+                "AND claim_fencing_token = ? AND claim_lease_expires_at_epoch_millis > ? " +
+                "AND access_revision = ?",
+            arrayOf(
+                prepared.workId,
+                prepared.attemptId,
+                commit.ownership?.ownerId,
+                prepared.claimFencingToken.toString(),
+                databaseNowMs(db).toString(),
+                prepared.accessRevision.toString(),
+            ),
         )
         if (updated != 1) throw FileIndexException.StaleSession(session.sessionId)
     }
@@ -2247,7 +2562,7 @@ class SqliteFileIndexStore(
         number(commit.tokenVersion.toLong())
         number(commit.pageSize.toLong())
         number(commit.observations.size.toLong())
-        commit.observations.sortedBy { it.rowIndex }.forEach { observation ->
+        commit.observations.sortedWith(compareBy<IndexObservation> { it.rowIndex }.thenBy { it.observationId }).forEach { observation ->
             field(observation.observationId)
             number(observation.rowIndex.toLong())
             number(observation.observedAtEpochMillis)
@@ -2297,8 +2612,31 @@ class SqliteFileIndexStore(
                 "AND a.canonical_serialization_version = c.canonical_serialization_version " +
                 "AND a.session_fencing_token = c.session_fencing_token " +
                 "AND a.claim_fencing_token = c.claim_fencing_token " +
-                "AND a.access_revision = c.access_revision THEN 1 ELSE 0 END " +
+                "AND a.access_revision = c.access_revision " +
+                "AND a.directory_identity_kind = c.directory_identity_kind " +
+                "AND a.provider_directory_id IS c.provider_directory_id " +
+                "AND a.volume_id IS c.volume_id " +
+                "AND a.directory_schema_version = c.directory_schema_version " +
+                "AND c.canonical_serialization_version = 2 " +
+                "AND a.canonical_serialization_version = 2 " +
+                "AND c.session_fencing_token > 0 AND c.claim_fencing_token > 0 " +
+                "AND c.access_revision > 0 AND c.access_revision = w.access_revision " +
+                "AND c.directory_identity_kind = w.directory_identity_kind " +
+                "AND c.provider_directory_id IS w.provider_directory_id " +
+                "AND c.volume_id IS w.volume_id " +
+                "AND c.directory_schema_version = w.directory_schema_version " +
+                "AND c.directory_key = w.directory_key " +
+                "AND w.scope_proven = 1 AND EXISTS (" +
+                "SELECT 1 FROM index_session_roots r WHERE r.session_id = w.session_id " +
+                "AND r.generation = w.generation AND r.root_directory_key = w.root_directory_key " +
+                "AND r.root_directory_key = w.directory_key " +
+                "AND r.root_identity_kind = w.directory_identity_kind " +
+                "AND r.provider_directory_id IS w.provider_directory_id " +
+                "AND r.volume_id IS w.volume_id " +
+                "AND r.directory_schema_version = w.directory_schema_version) THEN 1 ELSE 0 END " +
                 "FROM index_page_commits c " +
+                "JOIN index_directory_work w ON w.work_id = c.work_id " +
+                "AND w.session_id = c.session_id AND w.generation = c.generation " +
                 "LEFT JOIN index_page_attempts a ON a.attempt_id = c.attempt_id " +
                 "WHERE c.session_id = ? AND c.generation = ? AND c.work_id = ? " +
                 "AND c.enumeration_id = ? ORDER BY c.page_index",
@@ -2331,7 +2669,8 @@ class SqliteFileIndexStore(
         ) return false
         rows.forEachIndexed { index, row ->
             if (row.pageIndex != index || row.attemptId == null || row.attemptState != "COMMITTED" ||
-                !row.bindingValid || (index == 0 && row.pageToken != null) ||
+                !row.bindingValid || row.tokenVersion <= 0 || row.pageSize <= 0 ||
+                (index == 0 && row.pageToken != null) ||
                 (index > 0 && rows[index - 1].nextPageToken != row.pageToken)
             ) return false
             if (index > 0 && (row.tokenVersion != rows[0].tokenVersion || row.pageSize != rows[0].pageSize)) {
@@ -2346,6 +2685,37 @@ class SqliteFileIndexStore(
         session: IndexSession,
         access: AccessContext,
     ): Boolean {
+        val ambiguousDiscoveries = countRawDb(
+            db,
+            "SELECT COUNT(*) FROM (SELECT session_id, generation, discovery_ordinal " +
+                "FROM index_directory_discoveries GROUP BY session_id, generation, discovery_ordinal " +
+                "HAVING COUNT(*) > 1)",
+            emptyArray(),
+        )
+        val ambiguousEvents = countRawDb(
+            db,
+            "SELECT COUNT(*) FROM (SELECT session_id, generation, discovery_id, event_ordinal " +
+                "FROM index_directory_edge_events " +
+                "GROUP BY session_id, generation, discovery_id, event_ordinal HAVING COUNT(*) > 1)",
+            emptyArray(),
+        )
+        val duplicateEventKeys = countRawDb(
+            db,
+            "SELECT COUNT(*) FROM (SELECT discovery_id, event_key FROM index_directory_edge_events " +
+                "GROUP BY discovery_id, event_key HAVING COUNT(*) > 1)",
+            emptyArray(),
+        )
+        val mismatchedEvents = countRawDb(
+            db,
+            "SELECT COUNT(*) FROM index_directory_edge_events e " +
+                "LEFT JOIN index_directory_discoveries d ON d.discovery_id = e.discovery_id " +
+                "AND d.session_id = e.session_id AND d.generation = e.generation " +
+                "WHERE d.discovery_id IS NULL",
+            emptyArray(),
+        )
+        if (ambiguousDiscoveries != 0 || ambiguousEvents != 0 || duplicateEventKeys != 0 ||
+            mismatchedEvents != 0
+        ) return false
         val works = db.rawQuery(
             "SELECT work_id, directory_key FROM index_directory_work " +
                 "WHERE session_id = ? AND generation = ? AND required_traversal = 1",
@@ -2384,7 +2754,7 @@ class SqliteFileIndexStore(
         val activeAttempts = countRawDb(
             db,
             "SELECT COUNT(*) FROM index_page_attempts WHERE session_id = ? AND generation = ? " +
-                "AND state IN ('CREATED', 'RUNNING', 'RECEIVED')",
+                "AND state NOT IN ('COMMITTED', 'SUPERSEDED')",
             arrayOf(session.sessionId, session.generation.toString()),
         )
         if (activeAttempts != 0) return false
@@ -2427,10 +2797,12 @@ class SqliteFileIndexStore(
             val child = findWorkByIdDb(db, discovery.childWorkId) ?: return false
             if (parent.sessionId != session.sessionId || parent.generation != session.generation ||
                 child.sessionId != session.sessionId || child.generation != session.generation ||
+                parent.providerId != session.providerId || parent.sourceId != session.sourceId ||
+                child.providerId != session.providerId || child.sourceId != session.sourceId ||
                 discovery.parentDirectoryKey != parent.directoryKey ||
                 discovery.childDirectoryKey != child.directoryKey ||
-                !parent.requiredTraversal || !parent.scopeProven ||
-                parent.rootDirectoryKey != access.rootDirectoryKey ||
+                !parent.requiredTraversal || !parent.scopeProven || !child.requiredTraversal ||
+                !child.scopeProven || parent.rootDirectoryKey != access.rootDirectoryKey ||
                 child.rootDirectoryKey != access.rootDirectoryKey ||
                 !completedWorkEligibleDb(db, session, child, access)
             ) return false
@@ -2487,18 +2859,31 @@ class SqliteFileIndexStore(
         val successful = request.disposition in setOf("RESOLVED", "RETRY_SUCCEEDED")
         val coverageReducing = if (successful) 0 else 1
         val existing = db.rawQuery(
-            "SELECT disposition, coverage_reducing FROM index_directory_edge_events " +
-                "WHERE discovery_id = ? AND event_key = ?",
+            "SELECT session_id, generation, disposition, coverage_reducing " +
+                "FROM index_directory_edge_events WHERE discovery_id = ? AND event_key = ?",
             arrayOf(discovery.discoveryId, request.eventKey),
         ).use { cursor ->
-            if (!cursor.moveToFirst()) {
-                null
-            } else {
-                cursor.getString(0) to cursor.getInt(1)
+            buildList {
+                while (cursor.moveToNext()) {
+                    add(
+                        DiscoveryEventReplayRow(
+                            sessionId = cursor.getString(0),
+                            generation = cursor.getLong(1),
+                            disposition = cursor.getString(2),
+                            coverageReducing = cursor.getInt(3),
+                        ),
+                    )
+                }
             }
         }
-        if (existing != null) {
-            if (existing.first != request.disposition || existing.second != coverageReducing) {
+        if (existing.size > 1) {
+            throw FileIndexException.IdentityConflict("ambiguous discovery event replay")
+        }
+        if (existing.size == 1) {
+            val row = existing.single()
+            if (row.sessionId != discovery.sessionId || row.generation != discovery.generation ||
+                row.disposition != request.disposition || row.coverageReducing != coverageReducing
+            ) {
                 throw FileIndexException.IdentityConflict("discovery event replay mismatch")
             }
             return
@@ -2517,10 +2902,13 @@ class SqliteFileIndexStore(
             val parent = findWorkByIdDb(db, parentWorkId)
                 ?: throw FileIndexException.InvalidState("successful discovery parent is missing")
             if (parent.sessionId != session.sessionId || parent.generation != session.generation ||
+                child.sessionId != session.sessionId || child.generation != session.generation ||
+                parent.providerId != session.providerId || parent.sourceId != session.sourceId ||
+                child.providerId != session.providerId || child.sourceId != session.sourceId ||
                 discovery.parentDirectoryKey != parent.directoryKey ||
                 discovery.childDirectoryKey != child.directoryKey ||
-                !parent.requiredTraversal || !parent.scopeProven ||
-                parent.rootDirectoryKey != access.rootDirectoryKey ||
+                !parent.requiredTraversal || !parent.scopeProven || !child.requiredTraversal ||
+                !child.scopeProven || parent.rootDirectoryKey != access.rootDirectoryKey ||
                 child.rootDirectoryKey != access.rootDirectoryKey
             ) {
                 throw FileIndexException.InvalidState("discovery scope mismatch")
@@ -2689,6 +3077,16 @@ class SqliteFileIndexStore(
         ) {
             throw FileIndexException.StaleSession(session.sessionId)
         }
+        if (pointer != null) {
+            val latestRevision = db.rawQuery(
+                "SELECT MAX(access_revision) FROM index_session_access_snapshots " +
+                    "WHERE session_id = ? AND generation = ?",
+                arrayOf(session.sessionId, session.generation.toString()),
+            ).use { cursor ->
+                if (!cursor.moveToFirst() || cursor.isNull(0)) null else cursor.getLong(0)
+            }
+            if (latestRevision != pointer) throw FileIndexException.StaleSession(session.sessionId)
+        }
         val authorized = request.accessState == StorageSourceAccessState.ACCESSIBLE &&
             request.coverageGranted
         if (pointer == null) {
@@ -2698,7 +3096,7 @@ class SqliteFileIndexStore(
             val attempts = countRawDb(
                 db,
                 "SELECT COUNT(*) FROM index_page_attempts WHERE session_id = ? AND generation = ? " +
-                    "AND state IN ('CREATED', 'RUNNING', 'RECEIVED')",
+                    "AND state IN ('CREATED', 'RUNNING', 'RECEIVED', 'PREPARED')",
                 arrayOf(session.sessionId, session.generation.toString()),
             )
             if (attempts != 0) throw FileIndexException.InvalidState("initial access refresh has active attempts")
@@ -2728,13 +3126,13 @@ class SqliteFileIndexStore(
         val uncommitted = countRawDb(
             db,
             "SELECT COUNT(*) FROM index_page_attempts WHERE session_id = ? AND generation = ? " +
-                "AND state IN ('CREATED', 'RUNNING', 'RECEIVED')",
+                "AND state IN ('CREATED', 'RUNNING', 'RECEIVED', 'PREPARED')",
             arrayOf(session.sessionId, session.generation.toString()),
         )
         val superseded = db.update(
             NexusDatabase.TABLE_INDEX_PAGE_ATTEMPTS,
             ContentValues().apply { put("state", "SUPERSEDED") },
-            "session_id = ? AND generation = ? AND state IN ('CREATED', 'RUNNING', 'RECEIVED')",
+            "session_id = ? AND generation = ? AND state IN ('CREATED', 'RUNNING', 'RECEIVED', 'PREPARED')",
             arrayOf(session.sessionId, session.generation.toString()),
         )
         if (superseded != uncommitted) {
@@ -2980,6 +3378,7 @@ class SqliteFileIndexStore(
             put("directory_identity_kind", directory.kind.name)
             putNullableString("provider_directory_id", directory.providerDirectoryId)
             putNullableString("volume_id", directory.volumeId)
+            put("directory_schema_version", directory.schemaVersion)
             put("required_traversal", 1)
             put("execution_state", "PENDING")
             putNull("terminal_outcome")
@@ -3025,8 +3424,16 @@ class SqliteFileIndexStore(
             workId = cursor.getString(cursor.getColumnIndexOrThrow("work_id")),
             sessionId = cursor.getString(cursor.getColumnIndexOrThrow("session_id")),
             generation = cursor.getLong(cursor.getColumnIndexOrThrow("generation")),
+            providerId = cursor.getString(cursor.getColumnIndexOrThrow("provider_id")),
+            sourceId = cursor.getString(cursor.getColumnIndexOrThrow("source_id")),
             directoryKey = cursor.getString(cursor.getColumnIndexOrThrow("directory_key")),
             rootDirectoryKey = cursor.nullableString("root_directory_key"),
+            directoryIdentityKind = cursor.nullableString("directory_identity_kind")?.let {
+                DirectoryIdentityKind.valueOf(it)
+            },
+            providerDirectoryId = cursor.nullableString("provider_directory_id"),
+            volumeId = cursor.nullableString("volume_id"),
+            directorySchemaVersion = cursor.nullableString("directory_schema_version")?.toInt(),
             enumerationId = cursor.getString(cursor.getColumnIndexOrThrow("enumeration_id")),
             executionState = cursor.getString(cursor.getColumnIndexOrThrow("execution_state")),
             terminalOutcome = cursor.nullableString("terminal_outcome"),
@@ -3097,6 +3504,16 @@ class SqliteFileIndexStore(
         ).use { cursor ->
             if (!cursor.moveToFirst()) null else cursor.getLong(0)
         } ?: throw FileIndexException.IncompatibleResume("access snapshot is missing")
+        val latestRevision = db.rawQuery(
+            "SELECT MAX(access_revision) FROM index_session_access_snapshots " +
+                "WHERE session_id = ? AND generation = ?",
+            arrayOf(session.sessionId, session.generation.toString()),
+        ).use { cursor ->
+            if (!cursor.moveToFirst() || cursor.isNull(0)) null else cursor.getLong(0)
+        }
+        if (latestRevision != pointer) {
+            throw FileIndexException.IncompatibleResume("access pointer is stale")
+        }
         val snapshot = db.rawQuery(
             "SELECT access_state, coverage_granted, coverage_root_directory_key, " +
                 "coverage_requested_scope FROM index_session_access_snapshots " +
@@ -3122,7 +3539,7 @@ class SqliteFileIndexStore(
         ) {
             throw FileIndexException.IncompatibleResume("access scope is not authorized")
         }
-        return AccessContext(pointer, root.rootDirectoryKey, root.requestedAccessScope)
+        return AccessContext(pointer, root.rootDirectoryKey, root.requestedAccessScope, root.directory)
     }
 
     private fun requireResumeOwnershipDb(
@@ -3232,14 +3649,111 @@ class SqliteFileIndexStore(
         }
     }
 
+    private fun findReconciliationProofDb(
+        db: SQLiteDatabase,
+        sessionId: String,
+        generation: Long,
+    ): ReconciliationProofRow? = db.query(
+        NexusDatabase.TABLE_INDEX_RECONCILIATION_RUNS,
+        null,
+        "session_id = ? AND generation = ?",
+        arrayOf(sessionId, generation.toString()),
+        null,
+        null,
+        null,
+        "1",
+    ).use { cursor ->
+        if (!cursor.moveToFirst()) {
+            null
+        } else {
+            ReconciliationProofRow(
+                proofId = cursor.getString(cursor.getColumnIndexOrThrow("proof_id")),
+                sessionId = cursor.getString(cursor.getColumnIndexOrThrow("session_id")),
+                generation = cursor.getLong(cursor.getColumnIndexOrThrow("generation")),
+                originalSessionFencingToken = cursor.getLong(
+                    cursor.getColumnIndexOrThrow("original_session_fencing_token"),
+                ),
+                originalOwnerId = cursor.getString(cursor.getColumnIndexOrThrow("original_owner_id")),
+                terminalSessionFencingToken = cursor.getLong(
+                    cursor.getColumnIndexOrThrow("terminal_session_fencing_token"),
+                ),
+                terminalRuntimeFencingToken = cursor.getLong(
+                    cursor.getColumnIndexOrThrow("terminal_runtime_fencing_token"),
+                ),
+                accessRevision = cursor.getLong(cursor.getColumnIndexOrThrow("access_revision")),
+                rootDirectoryKey = cursor.getString(cursor.getColumnIndexOrThrow("root_directory_key")),
+                requestedScope = cursor.getString(cursor.getColumnIndexOrThrow("requested_scope")),
+                result = cursor.getString(cursor.getColumnIndexOrThrow("result")),
+            )
+        }
+    }
+
+    private fun insertReconciliationProofDb(
+        db: SQLiteDatabase,
+        session: IndexSession,
+        access: AccessContext,
+        terminalFence: Long,
+        proofId: String,
+    ) {
+        val ownership = session.ownership ?: throw FileIndexException.StaleSession(session.sessionId)
+        val owner = ownership.ownerId ?: throw FileIndexException.StaleSession(session.sessionId)
+        db.insertOrThrow(
+            NexusDatabase.TABLE_INDEX_RECONCILIATION_RUNS,
+            null,
+            ContentValues().apply {
+                put("proof_id", proofId)
+                put("session_id", session.sessionId)
+                put("generation", session.generation)
+                put("proof_version", 1)
+                put("original_session_fencing_token", ownership.fencingToken)
+                put("original_owner_id", owner)
+                put("terminal_session_fencing_token", terminalFence)
+                put("terminal_runtime_fencing_token", terminalFence)
+                put("access_revision", access.revision)
+                put("root_directory_key", access.rootDirectoryKey)
+                put("requested_scope", access.requestedScope)
+                put("result", "COMPLETED")
+                put("created_at_epoch_millis", databaseNowMs(db))
+            },
+        )
+    }
+
+    private fun validateReconciliationReplayOwnershipDb(
+        db: SQLiteDatabase,
+        session: IndexSession,
+        proof: ReconciliationProofRow,
+        supplied: IndexWriteOwnership?,
+    ) {
+        val ownership = supplied ?: throw FileIndexException.InvalidState("schema-4 ownership required")
+        val current = session.ownership ?: throw FileIndexException.StaleSession(session.sessionId)
+        if (session.state != IndexSessionState.COMPLETED ||
+            current.fencingToken != proof.terminalSessionFencingToken ||
+            current.ownerId != null || current.leaseExpiresAtEpochMillis != null ||
+            ownership.sessionFencingToken != proof.originalSessionFencingToken ||
+            ownership.ownerId != proof.originalOwnerId ||
+            ownership.claimFencingToken != null || ownership.attemptId != null ||
+            (ownership.accessRevision != null && ownership.accessRevision != proof.accessRevision)
+        ) {
+            throw FileIndexException.StaleSession(session.sessionId)
+        }
+        val runtime = findRuntimeDb(db, session.providerId, session.sourceId)
+        if (runtime?.activeSessionId != session.sessionId || runtime.generation != session.generation ||
+            runtime.fencingToken != proof.terminalRuntimeFencingToken
+        ) {
+            throw FileIndexException.StaleSession(session.sessionId)
+        }
+    }
+
     private fun transitionSessionOwnershipDb(
         db: SQLiteDatabase,
         oldSession: IndexSession,
         updated: IndexSession,
         reconciliationResult: String? = null,
+        reconciliationProofId: String? = null,
+        newFenceOverride: Long? = null,
     ): IndexSession {
         val databaseNow = databaseNowMs(db)
-        val newFence = nextFenceDb(db, oldSession.providerId, oldSession.sourceId)
+        val newFence = newFenceOverride ?: nextFenceDb(db, oldSession.providerId, oldSession.sourceId)
         val transitioned = updated.copy(
             ownership = IndexSessionOwnership(
                 fencingToken = newFence,
@@ -3250,6 +3764,11 @@ class SqliteFileIndexStore(
         val values = c.sessionValues(transitioned).apply {
             putAll(c.ownershipValues(transitioned))
             if (reconciliationResult != null) put("reconciliation_result", reconciliationResult)
+            if (reconciliationProofId != null) {
+                put("reconciliation_proof_id", reconciliationProofId)
+            } else if (reconciliationResult != null) {
+                putNull("reconciliation_proof_id")
+            }
         }
         val count = db.update(
             NexusDatabase.TABLE_INDEX_SESSIONS,
@@ -3301,20 +3820,28 @@ class SqliteFileIndexStore(
         val coverageGranted: Boolean,
         val coverageRootDirectoryKey: String?,
         val coverageRequestedScope: String,
+        val createdAtEpochMillis: Long? = null,
     )
 
     private data class AccessContext(
         val revision: Long,
         val rootDirectoryKey: String?,
         val requestedScope: String,
+        val rootDirectory: DirectoryIdentity,
     )
 
     private data class WorkRow(
         val workId: String,
         val sessionId: String,
         val generation: Long,
+        val providerId: String,
+        val sourceId: String,
         val directoryKey: String,
         val rootDirectoryKey: String?,
+        val directoryIdentityKind: DirectoryIdentityKind?,
+        val providerDirectoryId: String?,
+        val volumeId: String?,
+        val directorySchemaVersion: Int?,
         val enumerationId: String,
         val executionState: String,
         val terminalOutcome: String?,
@@ -3345,6 +3872,13 @@ class SqliteFileIndexStore(
         val attemptId: String?,
         val attemptState: String?,
         val bindingValid: Boolean,
+    )
+
+    private data class DiscoveryEventReplayRow(
+        val sessionId: String,
+        val generation: Long,
+        val disposition: String,
+        val coverageReducing: Int,
     )
 
     private data class DiscoveryGuardRow(
@@ -3398,6 +3932,20 @@ class SqliteFileIndexStore(
         val accessRevision: Long,
     )
 
+    private data class ReconciliationProofRow(
+        val proofId: String,
+        val sessionId: String,
+        val generation: Long,
+        val originalSessionFencingToken: Long,
+        val originalOwnerId: String,
+        val terminalSessionFencingToken: Long,
+        val terminalRuntimeFencingToken: Long,
+        val accessRevision: Long,
+        val rootDirectoryKey: String,
+        val requestedScope: String,
+        val result: String,
+    )
+
     private data class RuntimeRow(
         val generation: Long,
         val activeSessionId: String?,
@@ -3417,6 +3965,10 @@ class SqliteFileIndexStore(
         val attemptId: String?,
         val workId: String?,
         val enumerationId: String?,
+        val directoryIdentityKind: DirectoryIdentityKind?,
+        val providerDirectoryId: String?,
+        val volumeId: String?,
+        val directorySchemaVersion: Int?,
         val inputToken: String?,
         val inputTokenVersion: Int?,
         val pageSize: Int?,

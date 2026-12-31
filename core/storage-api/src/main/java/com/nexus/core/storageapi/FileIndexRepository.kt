@@ -151,6 +151,7 @@ data class CompleteIndexSessionRequest(
     val sessionId: String,
     val generation: Long,
     val ownership: IndexWriteOwnership? = null,
+    val reconciliationProofId: String? = null,
 ) {
     init {
         require(sessionId.isNotBlank())
@@ -194,6 +195,7 @@ data class IndexSessionCompletionResult(
     val session: IndexSession,
     val reconciled: Boolean,
     val staleCandidates: Int,
+    val reconciliationProofId: String? = null,
 )
 
 sealed class FileIndexException(

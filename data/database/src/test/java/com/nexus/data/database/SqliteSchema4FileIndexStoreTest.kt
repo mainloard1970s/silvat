@@ -1,5 +1,6 @@
 package com.nexus.data.database
 
+import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteException
@@ -20,6 +21,8 @@ import com.nexus.core.models.IndexSession
 import com.nexus.core.models.IndexSessionState
 import com.nexus.core.models.StorageUri
 import com.nexus.core.models.StorageSourceAccessState
+import com.nexus.core.models.StorageSourceDescriptor
+import com.nexus.core.models.StorageSourceKind
 import com.nexus.core.storageapi.AcknowledgeIndexConflictRequest
 import com.nexus.core.storageapi.ClaimDirectoryRequest
 import com.nexus.core.storageapi.CompleteIndexSessionRequest
@@ -145,7 +148,7 @@ class SqliteSchema4FileIndexStoreTest {
         val original = commit(session, observations = listOf(observation("one")))
         val committed = store.commitPage(original)
         val replay = store.commitPage(original.copy(ownership = committed.ownership))
-        assertEquals(1, replay.inserted)
+        assertEquals(committed.inserted, replay.inserted)
         assertEquals(1, count("index_page_commits"))
         val conflicting = original.copy(
             ownership = committed.ownership,
@@ -275,6 +278,48 @@ class SqliteSchema4FileIndexStoreTest {
             CompleteIndexSessionRequest(session.sessionId, session.generation, write(session)),
         )
         assertTrue(replay.reconciled)
+    }
+
+    @Test
+    fun completedReconciliationReplayRequiresOriginalOwnershipAndRuntime() = runBlocking {
+        val session = startSession()
+        store.commitPage(commit(session, commitId = "replay-proof"))
+        store.completeDirectory(
+            DirectoryCompletion(
+                sessionId = session.sessionId,
+                generation = session.generation,
+                directory = root,
+                pageIndex = 0,
+                enumerationQuality = DirectoryEnumerationQuality.COMPLETE_FLOW,
+                ownership = completionWrite(session),
+                consistencyClass = "SNAPSHOT_GUARANTEED",
+                reconciliationEligible = true,
+            ),
+        )
+        val original = CompleteIndexSessionRequest(
+            session.sessionId,
+            session.generation,
+            write(session),
+        )
+        assertTrue(store.reconcileSession(original).reconciled)
+        expectThrows(FileIndexException.InvalidState::class.java) {
+            store.reconcileSession(original.copy(ownership = null))
+        }
+        expectThrows(FileIndexException.StaleSession::class.java) {
+            store.reconcileSession(original.copy(ownership = write(session).copy(ownerId = "other-owner")))
+        }
+        expectThrows(FileIndexException.StaleSession::class.java) {
+            store.reconcileSession(
+                original.copy(
+                    ownership = write(session).copy(sessionFencingToken = write(session).sessionFencingToken + 1),
+                ),
+            )
+        }
+        assertFalse(store.reconcileSession(original.copy(reconciliationProofId = "forged-proof")).reconciled)
+        startSession()
+        expectThrows(FileIndexException.StaleSession::class.java) {
+            store.reconcileSession(original)
+        }
     }
 
     @Test
@@ -440,12 +485,19 @@ class SqliteSchema4FileIndexStoreTest {
         expectThrows(SQLiteException::class.java) {
             database.writeImmediate { db ->
                 db.execSQL(
-                    "INSERT INTO index_page_commits SELECT " +
-                        "'bad-binding', session_id, generation, directory_key, 99, page_token, " +
+                    "INSERT INTO index_page_commits (" +
+                        "commit_id, session_id, generation, directory_key, page_index, page_token, " +
+                        "next_page_token, token_version, committed_at_epoch_millis, attempt_id, work_id, " +
+                        "enumeration_id, input_token, input_token_version, page_size, payload_hash, " +
+                        "canonical_serialization_version, session_fencing_token, claim_fencing_token, " +
+                        "access_revision, directory_identity_kind, provider_directory_id, volume_id, " +
+                        "directory_schema_version) SELECT " +
+                        "'bad-binding', session_id, generation, directory_key, page_index, page_token, " +
                         "next_page_token, token_version, committed_at_epoch_millis, attempt_id, " +
                         "'wrong-work', enumeration_id, input_token, input_token_version, page_size, " +
                         "payload_hash, canonical_serialization_version, session_fencing_token, " +
-                        "claim_fencing_token, access_revision FROM index_page_commits",
+                        "claim_fencing_token, access_revision, directory_identity_kind, " +
+                        "provider_directory_id, volume_id, directory_schema_version FROM index_page_commits",
                 )
             }
         }
@@ -558,6 +610,13 @@ class SqliteSchema4FileIndexStoreTest {
                 ),
             )
         }
+        expectThrows(FileIndexException.StaleSession::class.java) {
+            store.completeDirectory(
+                completion.copy(
+                    ownership = pageOwnership.copy(claimFencingToken = claim.claimFencingToken - 1),
+                ),
+            )
+        }
         store.completeDirectory(completion.copy(ownership = pageOwnership))
         assertEquals(
             com.nexus.core.models.DirectoryScanState.FULLY_SCANNED,
@@ -582,6 +641,20 @@ class SqliteSchema4FileIndexStoreTest {
         }
         val replacement = store.claimDirectory(claimRequest(session))
         assertTrue(replacement.claimFencingToken > claim.claimFencingToken)
+        expectThrows(FileIndexException.StaleSession::class.java) {
+            store.completeDirectory(
+                DirectoryCompletion(
+                    sessionId = session.sessionId,
+                    generation = session.generation,
+                    directory = root,
+                    pageIndex = 0,
+                    enumerationQuality = DirectoryEnumerationQuality.COMPLETE_FLOW,
+                    ownership = pageOwnership,
+                    consistencyClass = "SNAPSHOT_GUARANTEED",
+                    reconciliationEligible = true,
+                ),
+            )
+        }
         store.completeDirectory(
             DirectoryCompletion(
                 sessionId = session.sessionId,
@@ -666,6 +739,19 @@ class SqliteSchema4FileIndexStoreTest {
     }
 
     @Test
+    fun replayRejectsDifferentActiveAttempt() = runBlocking {
+        val session = startSession()
+        val original = commit(session)
+        val committed = store.commitPage(original)
+        val claim = store.claimDirectory(claimRequest(session).copy(ownership = committed.ownership!!))
+        createAttempt(session, claim)
+        expectThrows(FileIndexException.StaleSession::class.java) {
+            store.commitPage(original.copy(ownership = committed.ownership))
+        }
+        assertEquals(1, count("index_page_commits"))
+    }
+
+    @Test
     fun pageAttemptRejectsArbitraryEnumerationId() = runBlocking {
         val session = startSession()
         val claim = store.claimDirectory(claimRequest(session))
@@ -673,6 +759,42 @@ class SqliteSchema4FileIndexStoreTest {
             createAttempt(session, claim, enumerationId = "arbitrary-enumeration")
         }
         assertEquals(0, count("index_page_attempts"))
+    }
+
+    @Test
+    fun rawAttemptWithMismatchedEnumerationIsRejected() = runBlocking {
+        val session = startSession()
+        val claim = store.claimDirectory(claimRequest(session))
+        val attempt = createAttempt(session, claim)
+        val values = database.read { db ->
+            ContentValues().also { copy ->
+                db.query(
+                    "index_page_attempts",
+                    null,
+                    "attempt_id = ?",
+                    arrayOf(attempt.attemptId),
+                    null,
+                    null,
+                    null,
+                    "1",
+                ).use { cursor ->
+                    check(cursor.moveToFirst())
+                    for (index in 0 until cursor.columnCount) {
+                        val name = cursor.getColumnName(index)
+                        when {
+                            cursor.isNull(index) -> copy.putNull(name)
+                            else -> copy.put(name, cursor.getString(index))
+                        }
+                    }
+                }
+            }
+        }
+        values.put("attempt_id", "raw-wrong-enumeration")
+        values.put("enumeration_id", "wrong-enumeration")
+        expectThrows(SQLiteException::class.java) {
+            database.writeImmediate { db -> db.insertOrThrow("index_page_attempts", null, values) }
+        }
+        assertEquals(1, count("index_page_attempts"))
     }
 
     @Test
@@ -902,6 +1024,496 @@ class SqliteSchema4FileIndexStoreTest {
         } finally {
             if (begun) other.endTransaction()
             other.close()
+        }
+        assertEquals(0, count("index_page_commits"))
+    }
+
+    @Test
+    fun transactionBodyFailureRollsBackWithoutRetry() = runBlocking {
+        val session = startSession()
+        val before = database.read { db ->
+            db.rawQuery(
+                "SELECT updated_at_epoch_millis FROM index_sessions WHERE session_id = ?",
+                arrayOf(session.sessionId),
+            ).use { cursor ->
+                check(cursor.moveToFirst())
+                cursor.getLong(0)
+            }
+        }
+        var attempts = 0
+        expectThrows(SQLiteException::class.java) {
+            database.writeImmediate { db ->
+                attempts++
+                db.execSQL(
+                    "UPDATE index_sessions SET updated_at_epoch_millis = updated_at_epoch_millis + 1 " +
+                        "WHERE session_id = ?",
+                    arrayOf(session.sessionId),
+                )
+                throw SQLiteException("non-busy body failure")
+            }
+        }
+        assertEquals(1, attempts)
+        val after = database.read { db ->
+            db.rawQuery(
+                "SELECT updated_at_epoch_millis FROM index_sessions WHERE session_id = ?",
+                arrayOf(session.sessionId),
+            ).use { cursor ->
+                check(cursor.moveToFirst())
+                cursor.getLong(0)
+            }
+        }
+        assertEquals(before, after)
+    }
+
+    @Test
+    fun claimLeaseExpiryAfterReceiveRejectsCommit() = runBlocking {
+        val session = startSession()
+        val claim = store.claimDirectory(claimRequest(session))
+        val attempt = createAttempt(session, claim)
+        val ownership = attemptOwnership(session, claim, attempt.attemptId)
+        store.receivePageAttempt(ReceivePageAttemptRequest(attempt.attemptId, ownership))
+        database.writeImmediate { db ->
+            db.execSQL(
+                "UPDATE index_directory_work SET claim_lease_expires_at_epoch_millis = 0 " +
+                    "WHERE work_id = ?",
+                arrayOf(claim.workId),
+            )
+        }
+        expectThrows(FileIndexException.StaleSession::class.java) {
+            store.commitPage(commit(session, ownership = ownership))
+        }
+        assertEquals(0, count("index_page_commits"))
+    }
+
+    @Test
+    fun claimLeaseExpiryBetweenNonterminalPagesRejectsNextPage() = runBlocking {
+        val session = startSession()
+        val claim = store.claimDirectory(claimRequest(session))
+        val pageOwnership = write(session).copy(
+            claimFencingToken = claim.claimFencingToken,
+            accessRevision = claim.accessRevision,
+        )
+        store.commitPage(commit(session, nextPageToken = "next", ownership = pageOwnership))
+        database.writeImmediate { db ->
+            db.execSQL(
+                "UPDATE index_directory_work SET claim_lease_expires_at_epoch_millis = 0 " +
+                    "WHERE work_id = ?",
+                arrayOf(claim.workId),
+            )
+        }
+        expectThrows(FileIndexException.StaleSession::class.java) {
+            store.claimDirectory(claimRequest(session).copy(ownership = pageOwnership))
+        }
+        expectThrows(FileIndexException.StaleSession::class.java) {
+            store.commitPage(
+                commit(
+                    session,
+                    pageIndex = 1,
+                    pageToken = "next",
+                    commitId = "after-claim-expiry",
+                    ownership = pageOwnership,
+                ),
+            )
+        }
+        assertEquals(1, count("index_page_commits"))
+    }
+
+    @Test
+    fun claimTakeoverRejectsFormerOwnerCommit() = runBlocking {
+        val session = startSession()
+        val claim = store.claimDirectory(claimRequest(session))
+        val attempt = createAttempt(session, claim)
+        val ownership = attemptOwnership(session, claim, attempt.attemptId)
+        store.receivePageAttempt(ReceivePageAttemptRequest(attempt.attemptId, ownership))
+        database.writeImmediate { db ->
+            db.execSQL(
+                "UPDATE index_directory_work SET claim_lease_expires_at_epoch_millis = 0 " +
+                    "WHERE work_id = ?",
+                arrayOf(claim.workId),
+            )
+        }
+        val replacement = store.claimDirectory(claimRequest(session))
+        assertTrue(replacement.claimFencingToken > claim.claimFencingToken)
+        expectThrows(FileIndexException.StaleSession::class.java) {
+            store.commitPage(commit(session, ownership = ownership))
+        }
+        assertEquals(0, count("index_page_commits"))
+    }
+
+    @Test
+    fun reorderedIdenticalObservationsReplayAndChangedContentFails() = runBlocking {
+        val session = startSession()
+        val first = observation("one").copy(rowIndex = 1)
+        val second = observation("two").copy(rowIndex = 2)
+        val original = commit(session, observations = listOf(first, second))
+        val committed = store.commitPage(original)
+        val replay = store.commitPage(
+            original.copy(observations = listOf(second, first), ownership = committed.ownership),
+        )
+        assertEquals(committed.inserted, replay.inserted)
+        assertEquals(1, count("index_page_commits"))
+        assertEquals(2, count("index_observations"))
+        val changed = second.copy(metadata = second.metadata.copy(displayName = "changed"))
+        expectThrows(FileIndexException.IdentityConflict::class.java) {
+            store.commitPage(
+                original.copy(
+                    observations = listOf(changed, first),
+                    ownership = committed.ownership,
+                ),
+            )
+        }
+        assertEquals(1, count("index_page_commits"))
+    }
+
+    @Test
+    fun updateOrReplaceCannotDeleteCommittedAttemptHistory() = runBlocking {
+        val session = startSession()
+        val claim = store.claimDirectory(claimRequest(session))
+        val attempt = createAttempt(session, claim)
+        val ownership = attemptOwnership(session, claim, attempt.attemptId)
+        store.receivePageAttempt(ReceivePageAttemptRequest(attempt.attemptId, ownership))
+        val originalCommit = commit(session, ownership = ownership)
+        store.commitPage(originalCommit)
+        val replacementValues = database.read { db ->
+            ContentValues().also { values ->
+                db.query(
+                    "index_page_attempts",
+                    null,
+                    "attempt_id = ?",
+                    arrayOf(attempt.attemptId),
+                    null,
+                    null,
+                    null,
+                    "1",
+                ).use { cursor ->
+                    check(cursor.moveToFirst())
+                    for (index in 0 until cursor.columnCount) {
+                        val name = cursor.getColumnName(index)
+                        when {
+                            name == "attempt_id" -> values.put(name, "second-attempt")
+                            name == "state" -> values.put(name, "CREATED")
+                            cursor.isNull(index) -> values.putNull(name)
+                            else -> values.put(name, cursor.getString(index))
+                        }
+                    }
+                }
+            }
+        }
+        database.writeImmediate { db ->
+            db.insertOrThrow("index_page_attempts", null, replacementValues)
+        }
+        suspend fun rowSnapshot(table: String, idColumn: String, id: String): List<String> = database.read { db ->
+            db.query(table, null, "$idColumn = ?", arrayOf(id), null, null, null, "1").use { cursor ->
+                check(cursor.moveToFirst())
+                (0 until cursor.columnCount).map { index ->
+                    val name = cursor.getColumnName(index)
+                    val value = if (cursor.isNull(index)) "<null>" else cursor.getString(index)
+                    "$name=$value"
+                }
+            }
+        }
+        val committedAttemptBefore = rowSnapshot("index_page_attempts", "attempt_id", attempt.attemptId)
+        val committedPageBefore = rowSnapshot("index_page_commits", "commit_id", originalCommit.commitId)
+        for (setting in listOf("OFF", "ON")) {
+            database.writeImmediate { db -> db.execSQL("PRAGMA recursive_triggers = $setting") }
+            expectThrows(SQLiteException::class.java) {
+                database.writeImmediate { db ->
+                    db.execSQL(
+                        "UPDATE OR REPLACE index_page_attempts SET state = 'COMMITTED' " +
+                            "WHERE attempt_id = 'second-attempt'",
+                    )
+                }
+            }
+        }
+        assertEquals(2, count("index_page_attempts"))
+        assertEquals(1, countWhere("index_page_attempts", "state = 'COMMITTED'"))
+        assertEquals(committedAttemptBefore, rowSnapshot("index_page_attempts", "attempt_id", attempt.attemptId))
+        assertEquals(committedPageBefore, rowSnapshot("index_page_commits", "commit_id", originalCommit.commitId))
+    }
+
+    @Test
+    fun rawSqlCannotAcknowledgeConflictWithoutCurrentProof() = runBlocking {
+        val session = startSession()
+        database.writeImmediate { db ->
+            db.execSQL(
+                "INSERT INTO index_identity_conflicts (" +
+                    "conflict_id, session_id, generation, provider_id, source_id, reason, state, " +
+                    "created_at_epoch_millis) VALUES ('raw-round2', ?, ?, ?, ?, " +
+                    "'LOCATION_COLLISION', 'OPEN', 1)",
+                arrayOf(session.sessionId, session.generation.toString(), PROVIDER, SOURCE),
+            )
+        }
+        database.writeImmediate { db ->
+            db.execSQL(
+                "INSERT INTO index_identity_conflicts (" +
+                    "conflict_id, session_id, generation, provider_id, source_id, reason, state, " +
+                    "created_at_epoch_millis) VALUES ('other-round2', ?, ?, ?, ?, " +
+                    "'LOCATION_COLLISION', 'OPEN', 1)",
+                arrayOf(session.sessionId, session.generation.toString(), PROVIDER, SOURCE),
+            )
+        }
+        for (setting in listOf("OFF", "ON")) {
+            database.writeImmediate { db -> db.execSQL("PRAGMA recursive_triggers = $setting") }
+            expectThrows(SQLiteException::class.java) {
+                database.writeImmediate { db ->
+                    db.execSQL(
+                        "UPDATE index_identity_conflicts SET state = 'ACKNOWLEDGED' " +
+                            "WHERE conflict_id = 'raw-round2'",
+                    )
+                }
+            }
+            expectThrows(SQLiteException::class.java) {
+                database.writeImmediate { db ->
+                    db.execSQL("INSERT OR REPLACE INTO index_identity_conflicts SELECT * FROM index_identity_conflicts")
+                }
+            }
+            expectThrows(SQLiteException::class.java) {
+                database.writeImmediate { db ->
+                    db.execSQL(
+                        "UPDATE OR REPLACE index_identity_conflicts SET conflict_id = 'other-round2' " +
+                            "WHERE conflict_id = 'raw-round2'",
+                    )
+                }
+            }
+            expectThrows(SQLiteException::class.java) {
+                database.writeImmediate { db ->
+                    db.execSQL(
+                        "UPDATE OR REPLACE index_identity_conflicts SET session_id = 'other-session' " +
+                            "WHERE conflict_id = 'raw-round2'",
+                    )
+                }
+            }
+            expectThrows(SQLiteException::class.java) {
+                database.writeImmediate { db ->
+                    db.execSQL(
+                        "UPDATE OR REPLACE index_identity_conflicts SET provider_id = 'other-provider' " +
+                            "WHERE conflict_id = 'raw-round2'",
+                    )
+                }
+            }
+        }
+        assertEquals(2, count("index_identity_conflicts"))
+        val acknowledged = store.acknowledgeIdentityConflict(
+            AcknowledgeIndexConflictRequest("raw-round2", write(session)),
+        )
+        assertEquals(IndexConflictState.ACKNOWLEDGED, acknowledged.state)
+        expectThrows(SQLiteException::class.java) {
+            database.writeImmediate { db ->
+                db.execSQL(
+                    "UPDATE index_identity_conflicts SET state = 'OPEN' " +
+                        "WHERE conflict_id = 'raw-round2'",
+                )
+            }
+        }
+    }
+
+    @Test
+    fun descriptorRevocationOverridesCompletedSessionCoverage() = runBlocking {
+        val session = startSession()
+        store.commitPage(commit(session))
+        store.completeDirectory(
+            DirectoryCompletion(
+                sessionId = session.sessionId,
+                generation = session.generation,
+                directory = root,
+                pageIndex = 0,
+                enumerationQuality = DirectoryEnumerationQuality.COMPLETE_FLOW,
+                ownership = completionWrite(session),
+                consistencyClass = "SNAPSHOT_GUARANTEED",
+                reconciliationEligible = true,
+            ),
+        )
+        assertTrue(
+            store.completeSession(
+                CompleteIndexSessionRequest(session.sessionId, session.generation, write(session)),
+            ).reconciled,
+        )
+        SqliteStorageSourceDescriptorStore(database).upsert(
+            StorageSourceDescriptor(
+                sourceId = SOURCE,
+                providerId = PROVIDER,
+                kind = StorageSourceKind.COLLECTION,
+                volumeId = VOLUME,
+                lastSuccessfulAccessCheckEpochMillis = 4_000_000_000_000L,
+                lastAccessState = StorageSourceAccessState.PERMISSION_REVOKED,
+            ),
+        )
+        val coverage = store.coverage(PROVIDER, SOURCE)
+        assertFalse(coverage.sourceAccessible)
+        assertFalse(coverage.scopedEnumerationComplete)
+        assertEquals(StorageSourceAccessState.PERMISSION_REVOKED, coverage.descriptorAccessState)
+        assertEquals(StorageSourceAccessState.PERMISSION_REVOKED, coverage.currentAccessState)
+        assertFalse(coverage.liveAuthorizationVerified)
+    }
+
+    @Test
+    fun fileObservedInAnotherDirectoryIsNotMarkedMissingByScanOrder() = runBlocking {
+        val session = startSession()
+        store.commitPage(commit(session))
+        database.writeImmediate { db ->
+            for ((recordId, displayName) in listOf("protected-record" to "name-protected", "missing-record" to "name-missing")) {
+                db.execSQL(
+                    "INSERT INTO indexed_files (" +
+                        "record_id, provider_id, source_id, identity_schema_version, identity_kind, " +
+                        "is_directory, capabilities, unknown_metadata_fields, lifecycle_state, " +
+                        "first_observed_at_epoch_millis, last_observed_at_epoch_millis, " +
+                        "last_session_generation, parent_directory_key, display_name) " +
+                        "VALUES (?, ?, ?, 1, 'UNKNOWN', 0, 'UNKNOWN,UNKNOWN,UNKNOWN,UNKNOWN', '', " +
+                        "'CURRENT', 1, 1, 0, ?, ?)",
+                    arrayOf(recordId, PROVIDER, SOURCE, root.directoryKey, displayName),
+                )
+            }
+            db.execSQL(
+                "INSERT INTO index_observations (" +
+                    "observation_id, session_id, generation, directory_key, page_index, row_index, " +
+                    "record_id, volume_id, observed_at_epoch_millis, disposition) " +
+                    "SELECT 'cross-directory-observation', ?, ?, 'another-directory', " +
+                    "99, 99, record_id, volume_id, last_observed_at_epoch_millis, 'MOVED' " +
+                    "FROM indexed_files WHERE record_id = 'protected-record'",
+                arrayOf(session.sessionId, session.generation.toString()),
+            )
+        }
+        store.completeDirectory(
+            DirectoryCompletion(
+                sessionId = session.sessionId,
+                generation = session.generation,
+                directory = root,
+                pageIndex = 0,
+                enumerationQuality = DirectoryEnumerationQuality.COMPLETE_FLOW,
+                ownership = completionWrite(session),
+                consistencyClass = "SNAPSHOT_GUARANTEED",
+                reconciliationEligible = true,
+            ),
+        )
+        store.completeSession(
+            CompleteIndexSessionRequest(session.sessionId, session.generation, write(session)),
+        )
+        suspend fun lifecycle(displayName: String): String = database.read { db ->
+            db.rawQuery(
+                "SELECT lifecycle_state FROM indexed_files WHERE display_name = ?",
+                arrayOf(displayName),
+            ).use { cursor ->
+                check(cursor.moveToFirst())
+                cursor.getString(0)
+            }
+        }
+        assertEquals("CURRENT", lifecycle("name-protected"))
+        assertEquals("STALE_CANDIDATE", lifecycle("name-missing"))
+        assertEquals(1, staleCount())
+    }
+
+    @Test
+    fun updateOrReplaceCannotDeleteIndexedFileHistory() = runBlocking {
+        val session = startSession()
+        store.commitPage(
+            commit(session, observations = listOf(observation("one"), observation("two"))),
+        )
+        val rows = database.read { db ->
+            db.rawQuery(
+                "SELECT record_id, provider_identity_key FROM indexed_files " +
+                    "WHERE record_id IS NOT NULL ORDER BY record_id",
+                null,
+            ).use { cursor ->
+                buildList {
+                    while (cursor.moveToNext()) add(cursor.getString(0) to cursor.getString(1))
+                }
+            }
+        }
+        assertEquals(2, rows.size)
+        val replacementValues = database.read { db ->
+            ContentValues().also { values ->
+                db.query(
+                    "indexed_files",
+                    null,
+                    "record_id = ?",
+                    arrayOf(rows[0].first),
+                    null,
+                    null,
+                    null,
+                    "1",
+                ).use { cursor ->
+                    check(cursor.moveToFirst())
+                    for (index in 0 until cursor.columnCount) {
+                        val name = cursor.getColumnName(index)
+                        if (cursor.isNull(index)) values.putNull(name) else values.put(name, cursor.getString(index))
+                    }
+                }
+            }
+        }
+        replacementValues.put("record_id", "replacement-record")
+        for (setting in listOf("OFF", "ON")) {
+            database.writeImmediate { db -> db.execSQL("PRAGMA recursive_triggers = $setting") }
+            expectThrows(SQLiteException::class.java) {
+                database.writeImmediate { db ->
+                    db.execSQL(
+                        "UPDATE OR REPLACE indexed_files SET record_id = ? WHERE record_id = ?",
+                        arrayOf(rows[1].first, rows[0].first),
+                    )
+                }
+            }
+            expectThrows(SQLiteException::class.java) {
+                database.writeImmediate { db ->
+                    db.execSQL(
+                        "UPDATE OR REPLACE indexed_files SET provider_identity_key = ? " +
+                            "WHERE record_id = ?",
+                        arrayOf(rows[1].second, rows[0].first),
+                    )
+                }
+            }
+            expectThrows(SQLiteException::class.java) {
+                database.writeImmediate { db ->
+                    db.insertWithOnConflict(
+                        "indexed_files",
+                        null,
+                        replacementValues,
+                        SQLiteDatabase.CONFLICT_REPLACE,
+                    )
+                }
+            }
+        }
+        assertEquals(2, count("indexed_files"))
+        val remaining = database.read { db ->
+            db.rawQuery(
+                "SELECT record_id, provider_identity_key FROM indexed_files " +
+                    "WHERE record_id IS NOT NULL ORDER BY record_id",
+                null,
+            ).use { cursor ->
+                buildList {
+                    while (cursor.moveToNext()) add(cursor.getString(0) to cursor.getString(1))
+                }
+            }
+        }
+        assertEquals(rows, remaining)
+    }
+
+    @Test
+    fun rawSqlCannotClassifyStaleWithoutReconciliationProof() = runBlocking {
+        val session = startSession()
+        store.commitPage(commit(session, observations = listOf(observation("protected"))))
+        expectThrows(SQLiteException::class.java) {
+            database.writeImmediate { db ->
+                db.execSQL("UPDATE indexed_files SET lifecycle_state = 'STALE_CANDIDATE'")
+            }
+        }
+        assertEquals(0, staleCount())
+    }
+
+    @Test
+    fun newerSnapshotWithoutPointerAdvanceFailsClosed() = runBlocking {
+        val session = startSession()
+        database.writeImmediate { db ->
+            db.execSQL(
+                "INSERT INTO index_session_access_snapshots (" +
+                    "session_id, generation, access_revision, access_state, coverage_granted, " +
+                    "coverage_root_directory_key, coverage_requested_scope, created_at_epoch_millis) " +
+                    "SELECT session_id, generation, 2, access_state, coverage_granted, " +
+                    "coverage_root_directory_key, coverage_requested_scope, created_at_epoch_millis " +
+                    "FROM index_session_access_snapshots WHERE access_revision = 1",
+                emptyArray<String>(),
+            )
+        }
+        expectThrows(FileIndexException.IncompatibleResume::class.java) {
+            store.commitPage(commit(session, commitId = "stale-pointer-commit"))
         }
         assertEquals(0, count("index_page_commits"))
     }

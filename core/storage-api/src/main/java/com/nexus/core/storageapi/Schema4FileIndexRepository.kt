@@ -2,6 +2,7 @@ package com.nexus.core.storageapi
 
 import com.nexus.core.models.CoverageAccessScope
 import com.nexus.core.models.DirectoryIdentity
+import com.nexus.core.models.DirectoryIdentityKind
 import com.nexus.core.models.IndexObservation
 import com.nexus.core.models.IndexSession
 import com.nexus.core.models.IndexSessionOwnership
@@ -59,8 +60,17 @@ data class IndexPageAttempt(
     val accessRevision: Long,
     val payloadHash: String,
     val canonicalSerializationVersion: Int,
+    val directoryIdentityKind: DirectoryIdentityKind? = null,
+    val providerDirectoryId: String? = null,
+    val volumeId: String? = null,
+    val directorySchemaVersion: Int? = null,
 )
 
+/**
+ * Persists provider-inspected access evidence; it is not proof of live Android authorization.
+ * Provider inspection occurs outside SQLite, and Android permission state can change before the
+ * database commit (the time-of-check/time-of-use boundary).
+ */
 data class RefreshAccessSnapshotRequest(
     val sessionId: String,
     val expectedOwnership: IndexSessionOwnership,

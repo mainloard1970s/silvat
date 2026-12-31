@@ -5,10 +5,12 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteException
 import android.database.sqlite.SQLiteOpenHelper
+import com.nexus.core.models.CoverageAccessScope
 import com.nexus.core.models.DirectoryEnumerationQuality
 import com.nexus.core.models.DirectoryScanState
 import com.nexus.core.models.IndexFailureReason
 import com.nexus.core.models.IndexSessionState
+import com.nexus.core.models.StorageSourceAccessState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -66,6 +68,10 @@ class NexusDatabase internal constructor(
             throw SQLiteException("Database downgrades are not supported: $oldVersion->$newVersion")
         }
 
+        override fun onOpen(db: SQLiteDatabase) {
+            createSchema5Round2IfNeeded(db)
+        }
+
         private fun migrate1To2(db: SQLiteDatabase) {
             db.execSQL("ALTER TABLE storage_sources ADD COLUMN removal_pending INTEGER NOT NULL DEFAULT 0")
             db.execSQL("UPDATE storage_sources SET descriptor_schema_version = 2")
@@ -95,7 +101,264 @@ class NexusDatabase internal constructor(
             SCHEMA4_TRIGGER_STATEMENTS.forEach(db::execSQL)
         }
 
+        private fun validateSchema4UniquenessDb(db: SQLiteDatabase) {
+            val checks = listOf(
+                "SELECT provider_id, source_id FROM index_sessions WHERE state = 'RUNNING' " +
+                    "GROUP BY provider_id, source_id HAVING COUNT(*) > 1" to
+                    "Ambiguous legacy active sessions",
+                "SELECT session_id, generation, directory_key FROM index_directory_work " +
+                    "GROUP BY session_id, generation, directory_key HAVING COUNT(*) > 1" to
+                    "Ambiguous legacy directory work",
+                "SELECT session_id, generation, discovery_ordinal FROM index_directory_discoveries " +
+                    "GROUP BY session_id, generation, discovery_ordinal HAVING COUNT(*) > 1" to
+                    "Ambiguous legacy discovery ordinals",
+                "SELECT session_id, generation, discovery_id, event_ordinal " +
+                    "FROM index_directory_edge_events GROUP BY session_id, generation, discovery_id, event_ordinal " +
+                    "HAVING COUNT(*) > 1" to "Ambiguous legacy discovery event ordinals",
+                "SELECT discovery_id, event_key FROM index_directory_edge_events " +
+                    "GROUP BY discovery_id, event_key HAVING COUNT(*) > 1" to
+                    "Ambiguous legacy discovery event keys",
+                "SELECT session_id, generation, work_id, enumeration_id, page_index " +
+                    "FROM index_page_attempts WHERE state = 'COMMITTED' " +
+                    "GROUP BY session_id, generation, work_id, enumeration_id, page_index HAVING COUNT(*) > 1" to
+                    "Ambiguous legacy committed attempts",
+                "SELECT session_id, generation, work_id, enumeration_id, page_index " +
+                    "FROM index_page_commits WHERE attempt_id IS NOT NULL " +
+                    "GROUP BY session_id, generation, work_id, enumeration_id, page_index HAVING COUNT(*) > 1" to
+                    "Ambiguous legacy page commits",
+                "SELECT session_id, directory_key, page_index FROM index_page_commits " +
+                    "WHERE attempt_id IS NULL GROUP BY session_id, directory_key, page_index " +
+                    "HAVING COUNT(*) > 1" to "Ambiguous legacy page commits",
+                "SELECT session_id, directory_key, page_index, row_index FROM index_observations " +
+                    "WHERE attempt_id IS NULL GROUP BY session_id, directory_key, page_index, row_index " +
+                    "HAVING COUNT(*) > 1" to "Ambiguous legacy observations",
+                "SELECT session_id, generation, access_revision FROM index_session_access_snapshots " +
+                    "GROUP BY session_id, generation, access_revision HAVING COUNT(*) > 1" to
+                    "Ambiguous legacy access snapshots",
+            )
+            checks.forEach { (query, message) ->
+                val duplicates = db.rawQuery("SELECT COUNT(*) FROM ($query)", null).use { cursor ->
+                    if (!cursor.moveToFirst()) 0 else cursor.getInt(0)
+                }
+                if (duplicates != 0) throw SQLiteException(message)
+            }
+        }
+
+        private fun invalidateLegacyReconciliationEvidenceDb(db: SQLiteDatabase) {
+            db.execSQL(
+                "UPDATE index_sessions SET reconciliation_proof_id = NULL WHERE " +
+                    "reconciliation_proof_id IS NOT NULL AND NOT EXISTS (" +
+                    "SELECT 1 FROM index_reconciliation_runs run " +
+                    "WHERE run.proof_id = index_sessions.reconciliation_proof_id)"
+            )
+            db.execSQL(
+                "UPDATE indexed_files SET reconciliation_proof_id = NULL WHERE " +
+                    "reconciliation_proof_id IS NOT NULL AND NOT EXISTS (" +
+                    "SELECT 1 FROM index_reconciliation_runs run " +
+                    "WHERE run.proof_id = indexed_files.reconciliation_proof_id)"
+            )
+            db.execSQL(
+                "UPDATE index_sessions SET " +
+                    "legacy_reconciliation_result = COALESCE(legacy_reconciliation_result, reconciliation_result), " +
+                    "reconciliation_result = 'LEGACY_UNVERIFIED' " +
+                    "WHERE reconciliation_result = 'COMPLETED' AND reconciliation_proof_id IS NULL"
+            )
+            db.execSQL(
+                "UPDATE index_directory_work SET reconciliation_eligible = 0 " +
+                    "WHERE (terminal_outcome IS NULL OR " +
+                    "directory_identity_kind IS NULL OR directory_schema_version IS NULL OR EXISTS (" +
+                    "SELECT 1 FROM index_page_commits c " +
+                    "LEFT JOIN index_page_attempts a ON a.attempt_id = c.attempt_id " +
+                    "WHERE c.work_id = index_directory_work.work_id AND (" +
+                    "c.canonical_serialization_version IS NULL OR c.canonical_serialization_version != 2 OR " +
+                    "a.attempt_id IS NULL OR a.canonical_serialization_version IS NULL OR " +
+                    "a.canonical_serialization_version != 2 OR a.directory_identity_kind IS NULL OR " +
+                    "a.directory_schema_version IS NULL OR c.directory_identity_kind IS NULL OR " +
+                    "c.directory_schema_version IS NULL OR c.directory_key != index_directory_work.directory_key OR " +
+                    "a.directory_key != c.directory_key OR a.work_id != c.work_id OR " +
+                    "a.enumeration_id != c.enumeration_id OR a.page_index != c.page_index)))"
+            )
+            db.execSQL(
+                "UPDATE index_directory_work SET reconciliation_eligible = 0 WHERE session_id IN (" +
+                    "SELECT session_id FROM index_page_attempts " +
+                    "WHERE state IN ('CREATED', 'RUNNING', 'RECEIVED', 'PREPARED'))"
+            )
+            db.execSQL(
+                "UPDATE index_directory_work SET reconciliation_eligible = 0 WHERE session_id IN (" +
+                    "SELECT session_id FROM index_identity_conflicts WHERE state = 'OPEN')"
+            )
+            db.execSQL(
+                "UPDATE index_directory_work SET reconciliation_eligible = 0 WHERE session_id IN (" +
+                    "SELECT d.session_id FROM index_directory_discoveries d WHERE NOT EXISTS (" +
+                    "SELECT 1 FROM index_directory_edge_events e " +
+                    "WHERE e.discovery_id = d.discovery_id AND e.session_id = d.session_id " +
+                    "AND e.generation = d.generation AND e.coverage_reducing = 0 " +
+                    "AND e.disposition IN ('RESOLVED', 'RETRY_SUCCEEDED') AND e.event_ordinal = (" +
+                    "SELECT MAX(latest.event_ordinal) FROM index_directory_edge_events latest " +
+                    "WHERE latest.discovery_id = d.discovery_id AND latest.session_id = d.session_id " +
+                    "AND latest.generation = d.generation)))"
+            )
+        }
+
+        private fun validateSchema4AccessStateDb(db: SQLiteDatabase) {
+            db.rawQuery(
+                "SELECT p.session_id, p.generation, p.access_revision, s.access_revision, " +
+                    "(SELECT MAX(x.access_revision) FROM index_session_access_snapshots x " +
+                    "WHERE x.session_id = p.session_id AND x.generation = p.generation), " +
+                    "r.root_directory_key, r.requested_access_scope, s2.access_scope " +
+                    "FROM index_session_access p " +
+                    "LEFT JOIN index_session_access_snapshots s " +
+                    "ON s.session_id = p.session_id AND s.generation = p.generation " +
+                    "AND s.access_revision = p.access_revision " +
+                    "LEFT JOIN index_session_roots r ON r.session_id = p.session_id " +
+                    "AND r.generation = p.generation " +
+                    "LEFT JOIN index_sessions s2 ON s2.session_id = p.session_id " +
+                    "AND s2.generation = p.generation",
+                null,
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    if (cursor.isNull(3) || cursor.isNull(4) ||
+                        cursor.getLong(2) != cursor.getLong(4) || cursor.isNull(5) ||
+                        cursor.isNull(6) || cursor.isNull(7)
+                    ) {
+                        throw SQLiteException("Legacy access pointer does not reference the current snapshot")
+                    }
+                }
+            }
+            var currentSession: String? = null
+            var currentGeneration = 0L
+            var expectedRevision = 1L
+            db.rawQuery(
+                "SELECT s.session_id, s.generation, s.access_revision, s.access_state, " +
+                    "s.coverage_granted, s.coverage_root_directory_key, s.coverage_requested_scope, " +
+                    "p.access_revision, r.root_directory_key, r.requested_access_scope, s2.access_scope " +
+                    "FROM index_session_access_snapshots s " +
+                    "LEFT JOIN index_session_access p ON p.session_id = s.session_id " +
+                    "AND p.generation = s.generation " +
+                    "LEFT JOIN index_session_roots r ON r.session_id = s.session_id " +
+                    "AND r.generation = s.generation " +
+                    "LEFT JOIN index_sessions s2 ON s2.session_id = s.session_id " +
+                    "AND s2.generation = s.generation " +
+                    "ORDER BY s.session_id, s.generation, s.access_revision",
+                null,
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    val sessionId = cursor.getString(0)
+                    val generation = cursor.getLong(1)
+                    if (sessionId != currentSession || generation != currentGeneration) {
+                        currentSession = sessionId
+                        currentGeneration = generation
+                        expectedRevision = 1L
+                    }
+                    if (cursor.isNull(2) || cursor.getLong(2) != expectedRevision ||
+                        cursor.isNull(7) || cursor.isNull(8) || cursor.isNull(9) || cursor.isNull(10)
+                    ) {
+                        throw SQLiteException("Legacy access snapshots are not sequential")
+                    }
+                    try {
+                        StorageSourceAccessState.valueOf(cursor.getString(3))
+                        CoverageAccessScope.valueOf(cursor.getString(6))
+                    } catch (error: IllegalArgumentException) {
+                        throw SQLiteException("Invalid legacy access snapshot enum", error)
+                    }
+                    val granted = cursor.getInt(4)
+                    val coverageRoot = if (cursor.isNull(5)) null else cursor.getString(5)
+                    val coverageRequestedScope = if (cursor.isNull(6)) null else cursor.getString(6)
+                    val rootKey = cursor.getString(8)
+                    val rootRequestedScope = cursor.getString(9)
+                    val sessionScope = cursor.getString(10)
+                    if ((granted != 0 && granted != 1) || coverageRoot != rootKey ||
+                        coverageRequestedScope == null || coverageRequestedScope != rootRequestedScope ||
+                        coverageRequestedScope != sessionScope || rootKey == null ||
+                        rootRequestedScope.isNullOrEmpty()
+                    ) {
+                        throw SQLiteException("Legacy access snapshot exceeds requested scope")
+                    }
+                    expectedRevision++
+                }
+            }
+        }
+
+        private fun createSchema5Round2IfNeeded(db: SQLiteDatabase) {
+            if (!schema5Round2Needed(db)) return
+            db.beginTransactionNonExclusive()
+            try {
+                validateSchema4UniquenessDb(db)
+                SCHEMA5_DDL_STATEMENTS.forEach { statement ->
+                    val trimmed = statement.trim()
+                    val alter = Regex("^ALTER TABLE ([A-Za-z0-9_]+) ADD COLUMN ([A-Za-z0-9_]+)")
+                        .find(trimmed)
+                    val create = Regex("^CREATE TABLE (?:IF NOT EXISTS )?([A-Za-z0-9_]+)")
+                        .find(trimmed)
+                    when {
+                        alter != null && hasColumn(db, alter.groupValues[1], alter.groupValues[2]) -> Unit
+                        create != null && tableExists(db, create.groupValues[1]) -> Unit
+                        else -> db.execSQL(statement)
+                    }
+                }
+                invalidateLegacyReconciliationEvidenceDb(db)
+                validateSchema4AccessStateDb(db)
+                dropSchema5Triggers(db)
+                SCHEMA5_TRIGGER_STATEMENTS.forEach(db::execSQL)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        }
+
+        private fun schema5Round2Needed(db: SQLiteDatabase): Boolean {
+            SCHEMA5_DDL_STATEMENTS.forEach { statement ->
+                val trimmed = statement.trim()
+                val alter = Regex("^ALTER TABLE ([A-Za-z0-9_]+) ADD COLUMN ([A-Za-z0-9_]+)")
+                    .find(trimmed)
+                val create = Regex("^CREATE TABLE (?:IF NOT EXISTS )?([A-Za-z0-9_]+)")
+                    .find(trimmed)
+                if (alter != null && !hasColumn(db, alter.groupValues[1], alter.groupValues[2])) {
+                    return true
+                }
+                if (create != null && !tableExists(db, create.groupValues[1])) return true
+            }
+            SCHEMA5_TRIGGER_STATEMENTS.forEach { statement ->
+                val name = Regex("^CREATE TRIGGER ([A-Za-z_][A-Za-z0-9_]*)")
+                    .find(statement.trim())?.groupValues?.get(1) ?: return true
+                if (!triggerExists(db, name)) return true
+            }
+            return false
+        }
+
+        private fun hasColumn(db: SQLiteDatabase, table: String, column: String): Boolean =
+            db.rawQuery("PRAGMA table_info($table)", null).use { cursor ->
+                var found = false
+                while (cursor.moveToNext()) {
+                    if (cursor.getString(1) == column) found = true
+                }
+                found
+            }
+
+        private fun tableExists(db: SQLiteDatabase, table: String): Boolean = objectExists(db, "table", table)
+
+        private fun triggerExists(db: SQLiteDatabase, trigger: String): Boolean =
+            objectExists(db, "trigger", trigger)
+
+        private fun objectExists(db: SQLiteDatabase, type: String, name: String): Boolean =
+            db.rawQuery(
+                "SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?",
+                arrayOf(type, name),
+            ).use { cursor -> cursor.moveToFirst() }
+
+        private fun dropSchema5Triggers(db: SQLiteDatabase) {
+            SCHEMA5_TRIGGER_STATEMENTS.forEach { statement ->
+                val name = Regex("^CREATE TRIGGER ([A-Za-z_][A-Za-z0-9_]*)")
+                    .find(statement.trim())?.groupValues?.get(1)
+                if (name != null) db.execSQL("DROP TRIGGER IF EXISTS $name")
+            }
+        }
+
         private fun createSchema5(db: SQLiteDatabase) {
+            validateSchema4UniquenessDb(db)
+            SCHEMA5_DDL_STATEMENTS.forEach(db::execSQL)
+            invalidateLegacyReconciliationEvidenceDb(db)
+            validateSchema4AccessStateDb(db)
             SCHEMA5_TRIGGER_STATEMENTS.forEach(db::execSQL)
         }
     }
@@ -107,30 +370,51 @@ class NexusDatabase internal constructor(
 
     suspend fun <T> write(block: (SQLiteDatabase) -> T): T = writeImmediate(block)
 
+    /**
+     * Retries acquisition and transaction-body busy failures with a fresh transaction. A busy
+     * failure from [SQLiteDatabase.endTransaction] is propagated instead of retried: Android
+     * SQLite does not provide a safe way to determine whether that commit completed.
+     */
     suspend fun <T> writeImmediate(block: (SQLiteDatabase) -> T): T = withContext(Dispatchers.IO) {
         var busyRetries = 0
         while (true) {
             currentCoroutineContext().ensureActive()
             var db: SQLiteDatabase? = null
-            var begun = false
+            var transactionOpen = false
+            var commitAttempted = false
             var retry = false
+            var failure: Throwable? = null
             try {
                 db = helper.writableDatabase
                 db.beginTransactionNonExclusive()
-                begun = true
+                transactionOpen = true
                 val result = block(db)
                 currentCoroutineContext().ensureActive()
                 db.setTransactionSuccessful()
+                commitAttempted = true
+                transactionOpen = false
+                db.endTransaction()
                 return@withContext result
             } catch (error: SQLiteException) {
-                if (isBusy(error) && busyRetries < MAX_BUSY_RETRIES) {
+                failure = error
+                if (!commitAttempted && isBusy(error) && busyRetries < MAX_BUSY_RETRIES) {
                     busyRetries++
                     retry = true
                 } else {
                     throw error
                 }
+            } catch (error: Throwable) {
+                failure = error
+                throw error
             } finally {
-                if (begun) db?.endTransaction()
+                if (transactionOpen) {
+                    try {
+                        db?.endTransaction()
+                    } catch (endError: Throwable) {
+                        failure?.addSuppressed(endError)
+                        throw (failure ?: endError)
+                    }
+                }
             }
             if (retry) delay(BUSY_RETRY_DELAY_MILLIS)
         }
@@ -282,6 +566,8 @@ class NexusDatabase internal constructor(
         const val TABLE_INDEX_DIRECTORY_DISCOVERIES = "index_directory_discoveries"
         const val TABLE_INDEX_DIRECTORY_EDGE_EVENTS = "index_directory_edge_events"
         const val TABLE_INDEX_PAGE_ATTEMPTS = "index_page_attempts"
+        const val TABLE_INDEX_RECONCILIATION_RUNS = "index_reconciliation_runs"
+        const val TABLE_INDEX_CONFLICT_ACKNOWLEDGMENTS = "index_conflict_acknowledgments"
         const val MAX_BUSY_RETRIES = 2
         const val BUSY_RETRY_DELAY_MILLIS = 20L
 
@@ -1030,11 +1316,134 @@ class NexusDatabase internal constructor(
         )
     }
 
+        val SCHEMA5_DDL_STATEMENTS = listOf(
+            "ALTER TABLE index_sessions ADD COLUMN reconciliation_proof_id TEXT",
+            "ALTER TABLE index_sessions ADD COLUMN legacy_reconciliation_result TEXT",
+            "ALTER TABLE indexed_files ADD COLUMN reconciliation_proof_id TEXT",
+            "ALTER TABLE index_identity_conflicts ADD COLUMN acknowledgment_proof_id TEXT",
+            "ALTER TABLE index_directory_work ADD COLUMN directory_schema_version INTEGER",
+            "ALTER TABLE index_page_attempts ADD COLUMN directory_identity_kind TEXT",
+            "ALTER TABLE index_page_attempts ADD COLUMN provider_directory_id TEXT",
+            "ALTER TABLE index_page_attempts ADD COLUMN volume_id TEXT",
+            "ALTER TABLE index_page_attempts ADD COLUMN directory_schema_version INTEGER",
+            "ALTER TABLE index_page_commits ADD COLUMN directory_identity_kind TEXT",
+            "ALTER TABLE index_page_commits ADD COLUMN provider_directory_id TEXT",
+            "ALTER TABLE index_page_commits ADD COLUMN volume_id TEXT",
+            "ALTER TABLE index_page_commits ADD COLUMN directory_schema_version INTEGER",
+            """
+            CREATE TABLE index_reconciliation_runs (
+                proof_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                proof_version INTEGER NOT NULL,
+                original_session_fencing_token INTEGER NOT NULL,
+                original_owner_id TEXT NOT NULL,
+                terminal_session_fencing_token INTEGER NOT NULL,
+                terminal_runtime_fencing_token INTEGER NOT NULL,
+                access_revision INTEGER NOT NULL,
+                root_directory_key TEXT NOT NULL,
+                requested_scope TEXT NOT NULL,
+                result TEXT NOT NULL,
+                created_at_epoch_millis INTEGER NOT NULL,
+                UNIQUE (session_id, generation)
+            )
+            """,
+            """
+            CREATE TABLE index_conflict_acknowledgments (
+                proof_id TEXT PRIMARY KEY,
+                conflict_id TEXT NOT NULL UNIQUE,
+                session_id TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                owner_id TEXT NOT NULL,
+                session_fencing_token INTEGER NOT NULL,
+                access_revision INTEGER NOT NULL,
+                proof_version INTEGER NOT NULL,
+                created_at_epoch_millis INTEGER NOT NULL
+            )
+            """,
+        )
+
         val SCHEMA5_TRIGGER_STATEMENTS = listOf(
+            """
+            CREATE TRIGGER directory_index_states_insert_conflict_guard
+            BEFORE INSERT ON directory_index_states
+            WHEN EXISTS(
+                SELECT 1 FROM directory_index_states
+                WHERE provider_id = NEW.provider_id AND source_id = NEW.source_id
+                AND directory_key = NEW.directory_key
+            )
+            BEGIN SELECT RAISE(ABORT, 'directory state insert conflict'); END
+            """,
+            """
+            CREATE TRIGGER storage_sources_insert_conflict_guard
+            BEFORE INSERT ON storage_sources
+            WHEN EXISTS(
+                SELECT 1 FROM storage_sources
+                WHERE provider_id = NEW.provider_id AND source_id = NEW.source_id
+            )
+            BEGIN SELECT RAISE(ABORT, 'storage source insert conflict'); END
+            """,
+            """
+            CREATE TRIGGER indexed_files_update_conflict_guard
+            BEFORE UPDATE ON indexed_files
+            WHEN EXISTS(
+                SELECT 1 FROM indexed_files other
+                WHERE other.rowid != OLD.rowid AND (
+                    other.record_id = NEW.record_id OR
+                    (NEW.provider_identity_key IS NOT NULL AND
+                        other.provider_id = NEW.provider_id AND other.source_id = NEW.source_id AND
+                        other.provider_identity_key = NEW.provider_identity_key))
+            )
+            BEGIN SELECT RAISE(ABORT, 'indexed file update conflict'); END
+            """,
+            """
+            CREATE TRIGGER indexed_files_identity_immutable
+            BEFORE UPDATE OF record_id, provider_id, source_id, identity_schema_version,
+                identity_kind, provider_document_id, volume_id, provider_identity_key ON indexed_files
+            WHEN OLD.record_id IS NOT NEW.record_id OR OLD.provider_id IS NOT NEW.provider_id OR
+                OLD.source_id IS NOT NEW.source_id OR
+                OLD.identity_schema_version IS NOT NEW.identity_schema_version OR
+                OLD.identity_kind IS NOT NEW.identity_kind OR
+                OLD.provider_document_id IS NOT NEW.provider_document_id OR
+                OLD.volume_id IS NOT NEW.volume_id OR
+                OLD.provider_identity_key IS NOT NEW.provider_identity_key
+            BEGIN SELECT RAISE(ABORT, 'indexed file identity is immutable'); END
+            """,
+            """
+            CREATE TRIGGER directory_index_states_update_conflict_guard
+            BEFORE UPDATE ON directory_index_states
+            WHEN EXISTS(
+                SELECT 1 FROM directory_index_states other
+                WHERE other.rowid != OLD.rowid AND other.provider_id = NEW.provider_id
+                AND other.source_id = NEW.source_id AND other.directory_key = NEW.directory_key
+            )
+            BEGIN SELECT RAISE(ABORT, 'directory state update conflict'); END
+            """,
+            """
+            CREATE TRIGGER directory_index_states_identity_immutable
+            BEFORE UPDATE OF provider_id, source_id, directory_key ON directory_index_states
+            WHEN OLD.provider_id IS NOT NEW.provider_id OR OLD.source_id IS NOT NEW.source_id OR
+                OLD.directory_key IS NOT NEW.directory_key
+            BEGIN SELECT RAISE(ABORT, 'directory state identity is immutable'); END
+            """,
+            """
+            CREATE TRIGGER storage_sources_identity_immutable
+            BEFORE UPDATE OF provider_id, source_id ON storage_sources
+            WHEN OLD.provider_id IS NOT NEW.provider_id OR OLD.source_id IS NOT NEW.source_id
+            BEGIN SELECT RAISE(ABORT, 'storage source identity is immutable'); END
+            """,
+            """
+            CREATE TRIGGER index_source_runtime_identity_immutable
+            BEFORE UPDATE OF provider_id, source_id ON index_source_runtime
+            WHEN OLD.provider_id IS NOT NEW.provider_id OR OLD.source_id IS NOT NEW.source_id
+            BEGIN SELECT RAISE(ABORT, 'runtime source identity is immutable'); END
+            """,
             """
             CREATE TRIGGER index_session_access_insert_guard
             BEFORE INSERT ON index_session_access
-            WHEN NEW.access_revision != 1 OR NOT EXISTS(
+            WHEN NEW.access_revision != 1 OR
+                (SELECT MAX(s.access_revision) FROM index_session_access_snapshots s
+                WHERE s.session_id = NEW.session_id AND s.generation = NEW.generation) != 1 OR NOT EXISTS(
                 SELECT 1 FROM index_session_access_snapshots s
                 WHERE s.session_id = NEW.session_id
                 AND s.generation = NEW.generation
@@ -1047,7 +1456,9 @@ class NexusDatabase internal constructor(
             BEFORE UPDATE ON index_session_access
             WHEN NEW.session_id IS NOT OLD.session_id OR
                 NEW.generation IS NOT OLD.generation OR
-                NEW.access_revision != (OLD.access_revision + 1) OR NOT EXISTS(
+                NEW.access_revision != (OLD.access_revision + 1) OR
+                NEW.access_revision != (SELECT MAX(s.access_revision) FROM index_session_access_snapshots s
+                    WHERE s.session_id = NEW.session_id AND s.generation = NEW.generation) OR NOT EXISTS(
                     SELECT 1 FROM index_session_access_snapshots s
                     WHERE s.session_id = NEW.session_id
                     AND s.generation = NEW.generation
@@ -1063,7 +1474,10 @@ class NexusDatabase internal constructor(
                 FROM index_session_access_snapshots previous
                 WHERE previous.session_id = NEW.session_id
                 AND previous.generation = NEW.generation
-            )
+            ) OR NEW.access_revision != COALESCE((
+                SELECT p.access_revision FROM index_session_access p
+                WHERE p.session_id = NEW.session_id AND p.generation = NEW.generation
+            ), 0) + 1
             BEGIN SELECT RAISE(ABORT, 'non-sequential access snapshot'); END
             """,
             """
@@ -1081,6 +1495,28 @@ class NexusDatabase internal constructor(
             BEGIN SELECT RAISE(ABORT, 'access snapshot exceeds requested scope'); END
             """,
             """
+            CREATE TRIGGER index_directory_discoveries_work_binding_guard
+            BEFORE INSERT ON index_directory_discoveries
+            WHEN (NEW.parent_work_id IS NOT NULL AND NOT EXISTS(
+                SELECT 1 FROM index_directory_work w WHERE w.work_id = NEW.parent_work_id
+                AND w.session_id = NEW.session_id AND w.generation = NEW.generation
+                AND w.directory_key = NEW.parent_directory_key)) OR
+                (NEW.child_work_id IS NOT NULL AND NOT EXISTS(
+                    SELECT 1 FROM index_directory_work w WHERE w.work_id = NEW.child_work_id
+                    AND w.session_id = NEW.session_id AND w.generation = NEW.generation
+                    AND w.directory_key = NEW.child_directory_key))
+            BEGIN SELECT RAISE(ABORT, 'discovery work mismatch'); END
+            """,
+            """
+            CREATE TRIGGER index_directory_edge_events_session_binding_guard
+            BEFORE INSERT ON index_directory_edge_events
+            WHEN NOT EXISTS(
+                SELECT 1 FROM index_directory_discoveries d
+                WHERE d.discovery_id = NEW.discovery_id AND d.session_id = NEW.session_id
+                AND d.generation = NEW.generation)
+            BEGIN SELECT RAISE(ABORT, 'discovery event session mismatch'); END
+            """,
+            """
             CREATE TRIGGER index_directory_work_scope_insert_guard
             BEFORE INSERT ON index_directory_work
             WHEN NEW.scope_proven = 1 AND NOT EXISTS(
@@ -1093,6 +1529,7 @@ class NexusDatabase internal constructor(
                 AND r.root_identity_kind = NEW.directory_identity_kind
                 AND r.provider_directory_id IS NEW.provider_directory_id
                 AND r.volume_id IS NEW.volume_id
+                AND r.directory_schema_version = NEW.directory_schema_version
                 AND s.provider_id = NEW.provider_id
                 AND s.source_id = NEW.source_id
             )
@@ -1111,10 +1548,104 @@ class NexusDatabase internal constructor(
                 AND r.root_identity_kind = NEW.directory_identity_kind
                 AND r.provider_directory_id IS NEW.provider_directory_id
                 AND r.volume_id IS NEW.volume_id
+                AND r.directory_schema_version = NEW.directory_schema_version
                 AND s.provider_id = NEW.provider_id
                 AND s.source_id = NEW.source_id
             )
             BEGIN SELECT RAISE(ABORT, 'directory scope proof exceeds requested root'); END
+            """,
+            """
+            CREATE TRIGGER indexed_files_insert_conflict_guard
+            BEFORE INSERT ON indexed_files
+            WHEN EXISTS(SELECT 1 FROM indexed_files WHERE record_id = NEW.record_id) OR
+                (NEW.provider_identity_key IS NOT NULL AND EXISTS(
+                    SELECT 1 FROM indexed_files
+                    WHERE provider_id = NEW.provider_id AND source_id = NEW.source_id
+                    AND provider_identity_key = NEW.provider_identity_key))
+            BEGIN SELECT RAISE(ABORT, 'indexed file insert conflict'); END
+            """,
+            """
+            CREATE TRIGGER indexed_files_immutable_delete
+            BEFORE DELETE ON indexed_files
+            BEGIN SELECT RAISE(ABORT, 'indexed file history is append-only'); END
+            """,
+            """
+            CREATE TRIGGER indexed_files_stale_insert_guard
+            BEFORE INSERT ON indexed_files
+            WHEN NEW.lifecycle_state = 'STALE_CANDIDATE' AND NOT EXISTS(
+                SELECT 1 FROM index_reconciliation_runs run
+                JOIN index_sessions s ON s.reconciliation_proof_id = run.proof_id
+                WHERE run.proof_id = NEW.reconciliation_proof_id
+                AND run.session_id = NEW.reconciliation_session_id
+                AND run.generation = NEW.reconciliation_generation
+                AND run.result = 'COMPLETED' AND s.state = 'COMPLETED'
+                AND s.reconciliation_proof_id = run.proof_id
+                AND NEW.record_id IS NOT NULL
+                AND s.provider_id = NEW.provider_id AND s.source_id = NEW.source_id
+                AND EXISTS (
+                    SELECT 1 FROM directory_index_states d
+                    WHERE d.session_id = run.session_id AND d.generation = run.generation
+                    AND d.directory_key = NEW.parent_directory_key AND d.state = 'FULLY_SCANNED')
+                AND NEW.last_session_generation <= run.generation
+                AND (NEW.last_session_id IS NULL OR NEW.last_session_id != run.session_id)
+                AND NOT EXISTS (
+                    SELECT 1 FROM index_observations o
+                    WHERE o.record_id = NEW.record_id AND o.session_id = run.session_id
+                    AND o.generation = run.generation))
+            BEGIN SELECT RAISE(ABORT, 'stale classification requires reconciliation proof'); END
+            """,
+            """
+            CREATE TRIGGER indexed_files_stale_update_guard
+            BEFORE UPDATE OF lifecycle_state ON indexed_files
+            WHEN NEW.lifecycle_state = 'STALE_CANDIDATE' AND OLD.lifecycle_state != 'STALE_CANDIDATE'
+                AND NOT EXISTS(
+                SELECT 1 FROM index_reconciliation_runs run
+                JOIN index_sessions s ON s.reconciliation_proof_id = run.proof_id
+                WHERE run.proof_id = NEW.reconciliation_proof_id
+                AND run.session_id = NEW.reconciliation_session_id
+                AND run.generation = NEW.reconciliation_generation
+                AND run.result = 'COMPLETED' AND s.state = 'COMPLETED'
+                AND s.reconciliation_proof_id = run.proof_id
+                AND NEW.record_id IS NOT NULL
+                AND s.provider_id = NEW.provider_id AND s.source_id = NEW.source_id
+                AND EXISTS (
+                    SELECT 1 FROM directory_index_states d
+                    WHERE d.session_id = run.session_id AND d.generation = run.generation
+                    AND d.directory_key = NEW.parent_directory_key AND d.state = 'FULLY_SCANNED')
+                AND NEW.last_session_generation <= run.generation
+                AND (NEW.last_session_id IS NULL OR NEW.last_session_id != run.session_id)
+                AND NOT EXISTS (
+                    SELECT 1 FROM index_observations o
+                    WHERE o.record_id = NEW.record_id AND o.session_id = run.session_id
+                    AND o.generation = run.generation))
+            BEGIN SELECT RAISE(ABORT, 'stale classification requires reconciliation proof'); END
+            """,
+            """
+            CREATE TRIGGER indexed_files_reconciliation_proof_guard
+            BEFORE UPDATE OF reconciliation_proof_id, reconciliation_session_id, reconciliation_generation
+            ON indexed_files
+            WHEN NEW.lifecycle_state = 'STALE_CANDIDATE' AND NEW.reconciliation_proof_id IS NOT NULL
+                AND NOT EXISTS(
+                SELECT 1 FROM index_reconciliation_runs run
+                JOIN index_sessions s ON s.reconciliation_proof_id = run.proof_id
+                WHERE run.proof_id = NEW.reconciliation_proof_id
+                AND run.session_id = NEW.reconciliation_session_id
+                AND run.generation = NEW.reconciliation_generation
+                AND run.result = 'COMPLETED' AND s.state = 'COMPLETED'
+                AND s.reconciliation_proof_id = run.proof_id
+                AND NEW.record_id IS NOT NULL
+                AND s.provider_id = NEW.provider_id AND s.source_id = NEW.source_id
+                AND EXISTS (
+                    SELECT 1 FROM directory_index_states d
+                    WHERE d.session_id = run.session_id AND d.generation = run.generation
+                    AND d.directory_key = NEW.parent_directory_key AND d.state = 'FULLY_SCANNED')
+                AND NEW.last_session_generation <= run.generation
+                AND (NEW.last_session_id IS NULL OR NEW.last_session_id != run.session_id)
+                AND NOT EXISTS (
+                    SELECT 1 FROM index_observations o
+                    WHERE o.record_id = NEW.record_id AND o.session_id = run.session_id
+                    AND o.generation = run.generation))
+            BEGIN SELECT RAISE(ABORT, 'invalid reconciliation proof pointer'); END
             """,
             """
             CREATE TRIGGER index_identity_conflicts_insert_conflict_guard
@@ -1178,6 +1709,373 @@ class NexusDatabase internal constructor(
             )
             BEGIN SELECT RAISE(ABORT, 'observation attempt mismatch'); END
             """,
+            """
+            CREATE TRIGGER index_directory_work_directory_identity_immutable
+            BEFORE UPDATE OF directory_identity_kind, provider_directory_id, volume_id,
+                directory_schema_version, enumeration_id ON index_directory_work
+            WHEN OLD.directory_identity_kind IS NOT NEW.directory_identity_kind OR
+                OLD.provider_directory_id IS NOT NEW.provider_directory_id OR
+                OLD.volume_id IS NOT NEW.volume_id OR
+                OLD.directory_schema_version IS NOT NEW.directory_schema_version OR
+                OLD.enumeration_id IS NOT NEW.enumeration_id
+            BEGIN SELECT RAISE(ABORT, 'directory work identity is immutable'); END
+            """,
+            """
+            CREATE TRIGGER index_page_attempts_directory_identity_immutable
+            BEFORE UPDATE OF directory_identity_kind, provider_directory_id, volume_id,
+                directory_schema_version ON index_page_attempts
+            WHEN OLD.directory_identity_kind IS NOT NEW.directory_identity_kind OR
+                OLD.provider_directory_id IS NOT NEW.provider_directory_id OR
+                OLD.volume_id IS NOT NEW.volume_id OR
+                OLD.directory_schema_version IS NOT NEW.directory_schema_version
+            BEGIN SELECT RAISE(ABORT, 'page attempt directory identity is immutable'); END
+            """,
+            """
+            CREATE TRIGGER index_page_attempts_work_binding_guard
+            BEFORE INSERT ON index_page_attempts
+            WHEN NOT EXISTS(
+                SELECT 1 FROM index_directory_work w
+                WHERE w.work_id = NEW.work_id
+                AND w.session_id = NEW.session_id
+                AND w.generation = NEW.generation
+                AND w.enumeration_id = NEW.enumeration_id
+                AND w.directory_key = NEW.directory_key
+                AND w.directory_identity_kind = NEW.directory_identity_kind
+                AND w.provider_directory_id IS NEW.provider_directory_id
+                AND w.volume_id IS NEW.volume_id
+                AND w.directory_schema_version = NEW.directory_schema_version
+            )
+            BEGIN SELECT RAISE(ABORT, 'page attempt work mismatch'); END
+            """,
+            """
+            CREATE TRIGGER index_page_commits_work_binding_guard
+            BEFORE INSERT ON index_page_commits
+            WHEN NEW.attempt_id IS NOT NULL AND NOT EXISTS(
+                SELECT 1 FROM index_directory_work w
+                WHERE w.work_id = NEW.work_id
+                AND w.session_id = NEW.session_id
+                AND w.generation = NEW.generation
+                AND w.enumeration_id = NEW.enumeration_id
+                AND w.directory_key = NEW.directory_key
+                AND w.directory_identity_kind = NEW.directory_identity_kind
+                AND w.provider_directory_id IS NEW.provider_directory_id
+                AND w.volume_id IS NEW.volume_id
+                AND w.directory_schema_version = NEW.directory_schema_version
+            )
+            BEGIN SELECT RAISE(ABORT, 'page commit work mismatch'); END
+            """,
+            """
+            CREATE TRIGGER index_page_attempts_ownership_insert_guard
+            BEFORE INSERT ON index_page_attempts
+            WHEN NOT EXISTS(
+                SELECT 1 FROM index_directory_work w
+                JOIN index_sessions s ON s.session_id = w.session_id AND s.generation = w.generation
+                JOIN index_source_runtime rt ON rt.provider_id = s.provider_id
+                    AND rt.source_id = s.source_id
+                JOIN index_session_access p ON p.session_id = s.session_id
+                    AND p.generation = s.generation
+                WHERE w.work_id = NEW.work_id AND w.session_id = NEW.session_id
+                AND w.generation = NEW.generation AND w.enumeration_id = NEW.enumeration_id
+                AND w.directory_key = NEW.directory_key AND s.state = 'RUNNING'
+                AND s.fencing_token = NEW.session_fencing_token AND s.owner_id = w.claim_owner_id
+                AND w.claim_fencing_token = NEW.claim_fencing_token
+                AND w.claim_lease_expires_at_epoch_millis >
+                    CAST(strftime('%s', 'now') AS INTEGER) * 1000
+                AND w.access_revision = NEW.access_revision
+                AND rt.active_session_id = s.session_id AND rt.generation = s.generation
+                AND rt.fencing_token = s.fencing_token AND p.access_revision = NEW.access_revision AND p.access_revision = (SELECT MAX(latest.access_revision) FROM index_session_access_snapshots latest WHERE latest.session_id = p.session_id AND latest.generation = p.generation)
+            )
+            BEGIN SELECT RAISE(ABORT, 'page attempt ownership is stale'); END
+            """,
+            """
+            CREATE TRIGGER index_page_commits_ownership_insert_guard
+            BEFORE INSERT ON index_page_commits
+            WHEN NEW.attempt_id IS NOT NULL AND NOT EXISTS(
+                SELECT 1 FROM index_directory_work w
+                JOIN index_page_attempts a ON a.attempt_id = NEW.attempt_id
+                JOIN index_sessions s ON s.session_id = w.session_id AND s.generation = w.generation
+                JOIN index_source_runtime rt ON rt.provider_id = s.provider_id
+                    AND rt.source_id = s.source_id
+                JOIN index_session_access p ON p.session_id = s.session_id
+                    AND p.generation = s.generation
+                WHERE w.work_id = NEW.work_id AND w.session_id = NEW.session_id
+                AND w.generation = NEW.generation AND w.enumeration_id = NEW.enumeration_id
+                AND w.directory_key = NEW.directory_key AND w.active_attempt_id = NEW.attempt_id
+                AND a.state = 'RECEIVED' AND a.session_fencing_token = NEW.session_fencing_token
+                AND a.claim_fencing_token = NEW.claim_fencing_token
+                AND a.access_revision = NEW.access_revision AND s.state = 'RUNNING'
+                AND s.fencing_token = NEW.session_fencing_token AND s.owner_id = w.claim_owner_id
+                AND w.claim_fencing_token = NEW.claim_fencing_token
+                AND w.claim_lease_expires_at_epoch_millis >
+                    CAST(strftime('%s', 'now') AS INTEGER) * 1000
+                AND w.access_revision = NEW.access_revision
+                AND rt.active_session_id = s.session_id AND rt.generation = s.generation
+                AND rt.fencing_token = s.fencing_token AND p.access_revision = NEW.access_revision AND p.access_revision = (SELECT MAX(latest.access_revision) FROM index_session_access_snapshots latest WHERE latest.session_id = p.session_id AND latest.generation = p.generation)
+            )
+            BEGIN SELECT RAISE(ABORT, 'page commit ownership is stale'); END
+            """,
+            """
+            CREATE TRIGGER index_page_commits_update_conflict_guard
+            BEFORE UPDATE ON index_page_commits
+            WHEN EXISTS(
+                SELECT 1 FROM index_page_commits other
+                WHERE other.rowid != OLD.rowid AND (
+                    other.commit_id = NEW.commit_id OR other.attempt_id = NEW.attempt_id OR
+                    (NEW.attempt_id IS NULL AND other.attempt_id IS NULL AND
+                        other.session_id = NEW.session_id AND other.directory_key = NEW.directory_key
+                        AND other.page_index = NEW.page_index) OR
+                    (NEW.attempt_id IS NOT NULL AND other.attempt_id IS NOT NULL AND
+                        other.session_id = NEW.session_id AND other.generation = NEW.generation
+                        AND other.work_id = NEW.work_id AND other.enumeration_id = NEW.enumeration_id
+                        AND other.page_index = NEW.page_index))
+            )
+            BEGIN SELECT RAISE(ABORT, 'page commit update conflict'); END
+            """,
+            """
+            CREATE TRIGGER index_page_attempts_update_conflict_guard
+            BEFORE UPDATE ON index_page_attempts
+            WHEN EXISTS(
+                SELECT 1 FROM index_page_attempts other
+                WHERE other.rowid != OLD.rowid AND (
+                    other.attempt_id = NEW.attempt_id OR
+                    (NEW.state = 'COMMITTED' AND other.state = 'COMMITTED' AND
+                        other.session_id = NEW.session_id AND
+                        other.generation = NEW.generation AND
+                        other.work_id = NEW.work_id AND
+                        other.enumeration_id = NEW.enumeration_id AND
+                        other.page_index = NEW.page_index)
+                )
+            )
+            BEGIN SELECT RAISE(ABORT, 'page attempt update conflict'); END
+            """,
+            """
+            CREATE TRIGGER index_sessions_update_conflict_guard
+            BEFORE UPDATE ON index_sessions
+            WHEN EXISTS(
+                SELECT 1 FROM index_sessions other
+                WHERE other.rowid != OLD.rowid AND other.session_id = NEW.session_id
+            ) OR (NEW.state = 'RUNNING' AND EXISTS(
+                SELECT 1 FROM index_sessions other
+                WHERE other.rowid != OLD.rowid
+                AND other.provider_id = NEW.provider_id
+                AND other.source_id = NEW.source_id
+                AND other.state = 'RUNNING'
+            ))
+            BEGIN SELECT RAISE(ABORT, 'session update conflict'); END
+            """,
+            """
+            CREATE TRIGGER index_identity_conflicts_update_conflict_guard
+            BEFORE UPDATE ON index_identity_conflicts
+            WHEN EXISTS(
+                SELECT 1 FROM index_identity_conflicts other
+                WHERE other.rowid != OLD.rowid AND other.conflict_id = NEW.conflict_id
+            )
+            BEGIN SELECT RAISE(ABORT, 'identity conflict update conflict'); END
+            """,
+            """
+            CREATE TRIGGER index_reconciliation_runs_insert_conflict_guard
+            BEFORE INSERT ON index_reconciliation_runs
+            WHEN EXISTS(SELECT 1 FROM index_reconciliation_runs WHERE proof_id = NEW.proof_id) OR
+                EXISTS(
+                    SELECT 1 FROM index_reconciliation_runs
+                    WHERE session_id = NEW.session_id AND generation = NEW.generation
+                )
+            BEGIN SELECT RAISE(ABORT, 'reconciliation proof insert conflict'); END
+            """,
+            """
+            CREATE TRIGGER index_reconciliation_runs_insert_guard
+            BEFORE INSERT ON index_reconciliation_runs
+            WHEN NEW.proof_version != 1 OR NEW.result != 'COMPLETED' OR
+                NEW.root_directory_key IS NULL OR
+                NEW.terminal_session_fencing_token <= NEW.original_session_fencing_token OR
+                NEW.terminal_runtime_fencing_token != NEW.terminal_session_fencing_token OR
+                NOT EXISTS(
+                    SELECT 1 FROM index_sessions s
+                    JOIN index_source_runtime rt ON rt.provider_id = s.provider_id
+                        AND rt.source_id = s.source_id
+                    JOIN index_session_access p ON p.session_id = s.session_id
+                        AND p.generation = s.generation
+                    JOIN index_session_access_snapshots snap ON snap.session_id = p.session_id
+                        AND snap.generation = p.generation AND snap.access_revision = p.access_revision
+                    JOIN index_session_roots r ON r.session_id = s.session_id
+                        AND r.generation = s.generation
+                    WHERE s.session_id = NEW.session_id AND s.generation = NEW.generation
+                    AND s.state = 'RUNNING'
+                    AND s.fencing_token = NEW.original_session_fencing_token
+                    AND s.owner_id = NEW.original_owner_id
+                    AND s.lease_expires_at_epoch_millis >
+                        CAST(strftime('%s', 'now') AS INTEGER) * 1000
+                    AND rt.active_session_id = s.session_id AND rt.generation = s.generation
+                    AND rt.fencing_token = s.fencing_token
+                    AND p.access_revision = NEW.access_revision AND p.access_revision = (SELECT MAX(latest.access_revision) FROM index_session_access_snapshots latest WHERE latest.session_id = p.session_id AND latest.generation = p.generation)
+                    AND snap.access_state = 'ACCESSIBLE' AND snap.coverage_granted = 1
+                    AND snap.coverage_root_directory_key = r.root_directory_key
+                    AND snap.coverage_requested_scope = r.requested_access_scope
+                    AND r.root_directory_key = NEW.root_directory_key
+                    AND r.requested_access_scope = NEW.requested_scope
+                    AND s.access_scope = NEW.requested_scope
+                )
+            BEGIN SELECT RAISE(ABORT, 'invalid reconciliation proof'); END
+            """,
+            """
+            CREATE TRIGGER index_reconciliation_runs_immutable_update
+            BEFORE UPDATE ON index_reconciliation_runs
+            BEGIN SELECT RAISE(ABORT, 'reconciliation proofs are append-only'); END
+            """,
+            """
+            CREATE TRIGGER index_reconciliation_runs_immutable_delete
+            BEFORE DELETE ON index_reconciliation_runs
+            BEGIN SELECT RAISE(ABORT, 'reconciliation proofs are append-only'); END
+            """,
+            """
+            CREATE TRIGGER index_sessions_reconciliation_proof_update_guard
+            BEFORE UPDATE OF reconciliation_proof_id ON index_sessions
+            WHEN (OLD.reconciliation_proof_id IS NOT NULL AND
+                NEW.reconciliation_proof_id IS NOT OLD.reconciliation_proof_id) OR
+                (NEW.reconciliation_proof_id IS NOT NULL AND NOT EXISTS(
+                    SELECT 1 FROM index_reconciliation_runs run
+                    WHERE run.proof_id = NEW.reconciliation_proof_id
+                    AND run.session_id = OLD.session_id AND run.generation = OLD.generation
+                    AND run.proof_version = 1 AND run.result = 'COMPLETED'
+                    AND run.terminal_session_fencing_token = NEW.fencing_token
+                    AND run.terminal_runtime_fencing_token = NEW.fencing_token
+                    AND NEW.state = 'COMPLETED'
+                ))
+            BEGIN SELECT RAISE(ABORT, 'invalid reconciliation proof pointer'); END
+            """,
+            """
+            CREATE TRIGGER index_source_runtime_reconciliation_proof_guard
+            BEFORE UPDATE OF fencing_token ON index_source_runtime
+            WHEN EXISTS(
+                SELECT 1 FROM index_sessions old_session
+                WHERE old_session.provider_id = OLD.provider_id
+                AND old_session.source_id = OLD.source_id
+                AND old_session.session_id = OLD.active_session_id
+                AND old_session.generation = OLD.generation
+                AND old_session.reconciliation_proof_id IS NOT NULL
+            ) AND NOT EXISTS(
+                SELECT 1 FROM index_reconciliation_runs run
+                JOIN index_sessions s ON s.reconciliation_proof_id = run.proof_id
+                WHERE s.provider_id = OLD.provider_id AND s.source_id = OLD.source_id
+                AND run.session_id = OLD.active_session_id AND run.generation = OLD.generation
+                AND run.terminal_runtime_fencing_token = NEW.fencing_token
+                AND run.terminal_session_fencing_token = NEW.fencing_token
+            ) AND NOT (
+                OLD.active_session_id IS NOT NULL AND NEW.fencing_token > OLD.fencing_token AND
+                (NEW.active_session_id IS NOT OLD.active_session_id OR NEW.generation != OLD.generation) AND
+                EXISTS(
+                    SELECT 1 FROM index_sessions old_session
+                    WHERE old_session.provider_id = OLD.provider_id
+                    AND old_session.source_id = OLD.source_id
+                    AND old_session.session_id = OLD.active_session_id
+                    AND old_session.generation = OLD.generation
+                    AND old_session.state = 'COMPLETED'
+                    AND old_session.reconciliation_proof_id IS NOT NULL
+                ) AND EXISTS(
+                    SELECT 1 FROM index_sessions new_session
+                    WHERE new_session.provider_id = OLD.provider_id
+                    AND new_session.source_id = OLD.source_id
+                    AND new_session.session_id = NEW.active_session_id
+                    AND new_session.generation = NEW.generation
+                    AND new_session.state = 'RUNNING'
+                    AND new_session.fencing_token = NEW.fencing_token
+                )
+            )
+            BEGIN SELECT RAISE(ABORT, 'invalid runtime reconciliation fence'); END
+            """,
+            """
+            CREATE TRIGGER index_conflict_acknowledgments_insert_conflict_guard
+            BEFORE INSERT ON index_conflict_acknowledgments
+            WHEN EXISTS(SELECT 1 FROM index_conflict_acknowledgments WHERE proof_id = NEW.proof_id) OR
+                EXISTS(SELECT 1 FROM index_conflict_acknowledgments WHERE conflict_id = NEW.conflict_id)
+            BEGIN SELECT RAISE(ABORT, 'conflict acknowledgment insert conflict'); END
+            """,
+            """
+            CREATE TRIGGER index_conflict_acknowledgments_insert_guard
+            BEFORE INSERT ON index_conflict_acknowledgments
+            WHEN NEW.proof_version != 1 OR
+                NOT EXISTS(
+                    SELECT 1 FROM index_identity_conflicts c
+                    WHERE c.conflict_id = NEW.conflict_id
+                    AND c.session_id = NEW.session_id AND c.generation = NEW.generation
+                ) OR NOT EXISTS(
+                    SELECT 1 FROM index_sessions s
+                    JOIN index_identity_conflicts c ON c.session_id = s.session_id
+                        AND c.generation = s.generation AND c.conflict_id = NEW.conflict_id
+                    JOIN index_source_runtime rt ON rt.provider_id = s.provider_id
+                        AND rt.source_id = s.source_id
+                    JOIN index_session_access p ON p.session_id = s.session_id
+                        AND p.generation = s.generation
+                    WHERE s.session_id = NEW.session_id AND s.generation = NEW.generation
+                    AND c.provider_id = s.provider_id AND c.source_id = s.source_id
+                    AND s.state = 'RUNNING'
+                    AND s.fencing_token = NEW.session_fencing_token
+                    AND s.owner_id = NEW.owner_id
+                    AND s.lease_expires_at_epoch_millis >
+                        CAST(strftime('%s', 'now') AS INTEGER) * 1000
+                    AND rt.active_session_id = s.session_id AND rt.generation = s.generation
+                    AND rt.fencing_token = s.fencing_token
+                    AND p.access_revision = NEW.access_revision AND p.access_revision = (SELECT MAX(latest.access_revision) FROM index_session_access_snapshots latest WHERE latest.session_id = p.session_id AND latest.generation = p.generation)
+                )
+            BEGIN SELECT RAISE(ABORT, 'invalid conflict acknowledgment ownership'); END
+            """,
+            """
+            CREATE TRIGGER index_conflict_acknowledgments_immutable_update
+            BEFORE UPDATE ON index_conflict_acknowledgments
+            BEGIN SELECT RAISE(ABORT, 'conflict acknowledgments are append-only'); END
+            """,
+            """
+            CREATE TRIGGER index_conflict_acknowledgments_immutable_delete
+            BEFORE DELETE ON index_conflict_acknowledgments
+            BEGIN SELECT RAISE(ABORT, 'conflict acknowledgments are append-only'); END
+            """,
+            """
+            CREATE TRIGGER index_identity_conflicts_acknowledgment_guard
+            BEFORE UPDATE OF state, acknowledgment_proof_id ON index_identity_conflicts
+            WHEN OLD.state = 'OPEN' AND NEW.state = 'ACKNOWLEDGED' AND (
+                NEW.acknowledgment_proof_id IS NULL OR NOT EXISTS(
+                    SELECT 1 FROM index_conflict_acknowledgments a
+                    JOIN index_sessions s ON s.session_id = a.session_id
+                        AND s.generation = a.generation
+                    JOIN index_source_runtime rt ON rt.provider_id = s.provider_id
+                        AND rt.source_id = s.source_id
+                    JOIN index_session_access p ON p.session_id = s.session_id
+                        AND p.generation = s.generation
+                    WHERE a.proof_id = NEW.acknowledgment_proof_id
+                    AND a.conflict_id = OLD.conflict_id
+                    AND a.session_id = OLD.session_id AND a.generation = OLD.generation
+                    AND a.proof_version = 1 AND s.state = 'RUNNING'
+                    AND s.fencing_token = a.session_fencing_token AND s.owner_id = a.owner_id
+                    AND s.lease_expires_at_epoch_millis >
+                        CAST(strftime('%s', 'now') AS INTEGER) * 1000
+                    AND rt.active_session_id = s.session_id AND rt.generation = s.generation
+                    AND rt.fencing_token = s.fencing_token
+                    AND p.access_revision = a.access_revision AND p.access_revision = (SELECT MAX(latest.access_revision) FROM index_session_access_snapshots latest WHERE latest.session_id = p.session_id AND latest.generation = p.generation))
+            )
+            BEGIN SELECT RAISE(ABORT, 'conflict acknowledgment proof required'); END
+            """,
+            """
+            CREATE TRIGGER index_identity_conflicts_open_ack_proof_guard
+            BEFORE UPDATE OF state, acknowledgment_proof_id ON index_identity_conflicts
+            WHEN OLD.state = 'OPEN' AND NEW.state = 'OPEN' AND
+                NEW.acknowledgment_proof_id IS NOT NULL
+            BEGIN SELECT RAISE(ABORT, 'open conflict acknowledgment proof is invalid'); END
+            """,
+            """
+            CREATE TRIGGER index_identity_conflicts_acknowledgment_immutable
+            BEFORE UPDATE OF state, acknowledgment_proof_id ON index_identity_conflicts
+            WHEN OLD.state = 'ACKNOWLEDGED' AND (
+                NEW.state != 'ACKNOWLEDGED' OR
+                NEW.acknowledgment_proof_id IS NOT OLD.acknowledgment_proof_id OR
+                NOT EXISTS(
+                    SELECT 1 FROM index_conflict_acknowledgments a
+                    WHERE a.proof_id = OLD.acknowledgment_proof_id
+                    AND a.conflict_id = OLD.conflict_id
+                    AND a.session_id = OLD.session_id AND a.generation = OLD.generation
+                    AND a.proof_version = 1)
+            )
+            BEGIN SELECT RAISE(ABORT, 'acknowledged conflict history is immutable'); END
+            """,
         )
 
     private data class LegacySession(
@@ -1201,7 +2099,18 @@ internal fun databaseNowMs(db: SQLiteDatabase): Long = db.rawQuery(
 
 private fun isBusy(error: SQLiteException): Boolean {
     val message = error.message?.lowercase().orEmpty()
-    return "busy" in message || "locked" in message
+    return listOf(
+        "database is locked",
+        "database table is locked",
+        "database is busy",
+        "database table is busy",
+        "database locked",
+        "database table locked",
+        "database busy",
+        "database table busy",
+        "sqlite_busy",
+        "sqlite_locked",
+    ).any(message::contains)
 }
 
 private fun countRawDb(db: SQLiteDatabase, sql: String, args: Array<out String?>): Int =

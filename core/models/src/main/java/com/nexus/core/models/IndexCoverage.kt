@@ -33,6 +33,10 @@ data class IndexCoverage(
     val temporarilyUnavailable: Boolean,
     val unvisitedAreaState: UnvisitedAreaState,
     val scopedEnumerationComplete: Boolean,
+    val scanAccessState: StorageSourceAccessState? = null,
+    val descriptorAccessState: StorageSourceAccessState? = null,
+    val currentAccessState: StorageSourceAccessState? = null,
+    val liveAuthorizationVerified: Boolean = false,
 ) {
     init {
         require(directoriesDiscovered >= 0)

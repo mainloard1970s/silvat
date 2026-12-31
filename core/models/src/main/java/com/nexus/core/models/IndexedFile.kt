@@ -50,6 +50,7 @@ data class IndexedFile(
     val lastSessionGeneration: Long = 0,
     val reconciliationSessionId: String? = null,
     val reconciliationGeneration: Long = 0,
+    val reconciliationProofId: String? = null,
 ) {
     init {
         require(recordId.isNotBlank())
