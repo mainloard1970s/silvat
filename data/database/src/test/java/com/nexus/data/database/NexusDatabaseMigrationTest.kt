@@ -43,7 +43,7 @@ class NexusDatabaseMigrationTest {
         database = NexusDatabase(context, TEST_DATABASE)
 
         database.read { db ->
-            assertEquals(5, db.version)
+            assertEquals(6, db.version)
             assertTrue(tableExists(db, "indexed_files"))
             assertTrue(tableExists(db, "index_sessions"))
             assertTrue(tableExists(db, "directory_index_states"))
@@ -62,7 +62,7 @@ class NexusDatabaseMigrationTest {
         assertFalse(restored.removalPending)
         assertEquals(2, restored.schemaVersion)
         database.read { db ->
-            assertEquals(5, db.version)
+            assertEquals(6, db.version)
             assertTrue(tableExists(db, "indexed_files"))
             assertEquals(1, count(db, "unrelated_records"))
         }
@@ -78,7 +78,7 @@ class NexusDatabaseMigrationTest {
         assertTrue(restored.removalPending)
         assertFalse(restored.enabled)
         database.read { db ->
-            assertEquals(5, db.version)
+            assertEquals(6, db.version)
             assertEquals(1, count(db, "unrelated_records"))
         }
     }

@@ -454,11 +454,27 @@ engines, and everything depends only on `core` modules. No module ever depends o
 
 ### Schema, coverage, and deferred work
 
-- Database schema version 5 preserves the phase-3 index tables and adds the schema-4 queue,
-  attempt, ownership, root, and access-snapshot tables plus schema-5 integrity triggers. Fresh
-  databases and 1→2→3→4→5 migrations are supported. Migration failure rolls back without deleting
+- Database schema version 6 preserves the phase-3 index tables and adds the schema-4 queue,
+  attempt, ownership, root, and access-snapshot tables plus schema-4/5/6 integrity triggers. Fresh
+  databases and 1→2→3→4→5→6 migrations are supported. Migration failure rolls back without deleting
   source descriptors or unrelated records. Legacy RUNNING sessions are recovered without fabricating
-  fencing tokens or completion evidence. There are no foreign-key cascades and no fingerprint table.
+  fencing tokens or completion evidence. Existing reconciliation proofs and conflict acknowledgments
+  are preserved as `LEGACY_UNVERIFIED`; existing work is not silently made reconciliation-eligible.
+  Schema-6 creation records whether a session is deliberately unscoped, has an immutable committed
+  root, or has unverifiable legacy scope. Root, ownership, claim, access, proof, and acknowledgment
+  transitions are guarded in SQLite as well as in repository transactions. There are no foreign-key
+  cascades and no fingerprint table.
+- Terminal reconciliation requires a canonical-v2, single-session-fence page chain with exact
+  directory/work/attempt/commit identity, sequential coordinates, a null initial token, and non-null
+  linked subsequent tokens. Completed-session replay validates the proof's original fence and current
+  replay ownership; it does not trust a legacy completion marker.
+- Coverage is scoped to the latest session and its immutable requested root. Enumeration counts
+  require `COMPLETE_FLOW` and `SNAPSHOT_GUARANTEED`; historical files and other sessions do not inflate
+  current counts. Unscoped or unverifiable sessions fail closed, and persisted access state is never
+  represented as live Android authorization.
+- Busy acquisition and transaction-body failures are retried with a fresh bounded transaction. An
+  ambiguous commit-time failure is propagated rather than retried or reported as successful; Android
+  SQLite cannot safely determine whether that commit completed.
 - Access snapshots are immutable, sequential revisions with a compare-and-swap current pointer.
   Provider-backed authorization inspection belongs to the provider integration layer and occurs
   outside the SQLite write transaction. Android permission state can change after that inspection

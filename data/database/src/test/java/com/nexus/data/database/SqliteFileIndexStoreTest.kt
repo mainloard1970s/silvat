@@ -2,6 +2,7 @@ package com.nexus.data.database
 
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteException
 import com.nexus.core.models.CoverageAccessScope
 import com.nexus.core.models.DirectoryEnumerationQuality
 import com.nexus.core.models.DirectoryIdentity
@@ -674,24 +675,16 @@ class SqliteFileIndexStoreTest {
     fun forgedCompletedMarkerDoesNotBypassReplayValidation() = runBlocking {
         val session = startSession()
         store.commitPage(commit(session, session, observations = emptyList()))
-        store.completeDirectory(
-            DirectoryCompletion(
-                sessionId = session.sessionId,
-                generation = session.generation,
-                directory = root,
-                pageIndex = 0,
-                enumerationQuality = DirectoryEnumerationQuality.INTERRUPTED,
-            ).withOwnership(session),
-        )
-        store.completeSession(
-            CompleteIndexSessionRequest(session.sessionId, session.generation).withOwnership(session),
-        )
-        database.writeImmediate { db ->
-            db.execSQL(
-                "UPDATE index_sessions SET state = 'COMPLETED', reconciliation_result = 'COMPLETED' " +
-                    "WHERE session_id = ?",
-                arrayOf(session.sessionId),
-            )
+        assertThrows(SQLiteException::class.java) {
+            runBlocking {
+                database.writeImmediate { db ->
+                    db.execSQL(
+                        "UPDATE index_sessions SET state = 'COMPLETED', reconciliation_result = 'COMPLETED' " +
+                            "WHERE session_id = ?",
+                        arrayOf(session.sessionId),
+                    )
+                }
+            }
         }
         val result = store.completeSession(
             CompleteIndexSessionRequest(session.sessionId, session.generation).withOwnership(session),

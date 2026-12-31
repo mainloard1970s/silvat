@@ -7,6 +7,8 @@ import android.database.sqlite.SQLiteException
 import android.database.sqlite.SQLiteOpenHelper
 import com.nexus.core.models.CoverageAccessScope
 import com.nexus.core.models.DirectoryEnumerationQuality
+import com.nexus.core.models.DirectoryIdentity
+import com.nexus.core.models.DirectoryIdentityKind
 import com.nexus.core.models.DirectoryScanState
 import com.nexus.core.models.IndexFailureReason
 import com.nexus.core.models.IndexSessionState
@@ -35,10 +37,11 @@ class NexusDatabase internal constructor(
             createIndexSchema(db)
             createSchema4(db)
             createSchema5(db)
+            createSchema6(db)
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-            if (newVersion !in 2..5) {
+            if (newVersion !in 2..6) {
                 throw SQLiteException("Unsupported database upgrade: $oldVersion->$newVersion")
             }
             var version = oldVersion
@@ -59,6 +62,10 @@ class NexusDatabase internal constructor(
                 migrate4To5(db)
                 version = 5
             }
+            if (version == 5 && newVersion >= 6) {
+                migrate5To6(db)
+                version = 6
+            }
             if (version != newVersion) {
                 throw SQLiteException("Unsupported database upgrade: $oldVersion->$newVersion")
             }
@@ -69,7 +76,14 @@ class NexusDatabase internal constructor(
         }
 
         override fun onOpen(db: SQLiteDatabase) {
-            createSchema5Round2IfNeeded(db)
+            if (db.version == DATABASE_VERSION) {
+                NexusDatabaseSchema6.validate(
+                    db,
+                    listOf(CREATE_STORAGE_SOURCES_INDEX) + INDEX_SCHEMA_STATEMENTS +
+                        SCHEMA4_DDL_STATEMENTS + SCHEMA5_DDL_STATEMENTS,
+                    SCHEMA4_TRIGGER_STATEMENTS + SCHEMA5_TRIGGER_STATEMENTS,
+                )
+            }
         }
 
         private fun migrate1To2(db: SQLiteDatabase) {
@@ -88,6 +102,42 @@ class NexusDatabase internal constructor(
 
         private fun migrate4To5(db: SQLiteDatabase) {
             createSchema5(db)
+        }
+
+        private fun migrate5To6(db: SQLiteDatabase) {
+            NexusDatabaseSchema6.migrate(
+                db,
+                listOf(CREATE_STORAGE_SOURCES_INDEX) + INDEX_SCHEMA_STATEMENTS + SCHEMA4_DDL_STATEMENTS,
+                SCHEMA5_DDL_STATEMENTS,
+                SCHEMA4_TRIGGER_STATEMENTS,
+                SCHEMA5_TRIGGER_STATEMENTS,
+                validateUniqueness = { validateSchema4UniquenessDb(it) },
+                invalidateEvidence = { invalidateLegacyReconciliationEvidenceDb(it) },
+                validateAccess = { validateSchema4AccessStateDb(it) },
+                validateRoot = { row ->
+                    val kind = row.rootIdentityKind?.let {
+                        runCatching { DirectoryIdentityKind.valueOf(it) }.getOrNull()
+                    }
+                    kind != null && runCatching {
+                        DirectoryIdentity(
+                            providerId = row.providerId,
+                            sourceId = row.sourceId,
+                            volumeId = row.volumeId,
+                            providerDirectoryId = row.providerDirectoryId,
+                            kind = kind,
+                            schemaVersion = row.rootDirectorySchemaVersion ?: 0,
+                        )
+                    }.getOrNull()?.directoryKey == row.rootDirectoryKey &&
+                        row.requestedAccessScope == row.accessScope &&
+                        row.rootIdentitySchemaVersion == row.identitySchemaVersion &&
+                        row.rootDirectorySchemaVersion == row.directorySchemaVersion &&
+                        row.rootSessionSchemaVersion == row.sessionSchemaVersion
+                },
+            )
+        }
+
+        private fun createSchema6(db: SQLiteDatabase) {
+            migrate5To6(db)
         }
 
         private fun createIndexSchema(db: SQLiteDatabase) {
@@ -398,8 +448,8 @@ class NexusDatabase internal constructor(
                 currentCoroutineContext().ensureActive()
                 db.setTransactionSuccessful()
                 commitAttempted = true
-                transactionOpen = false
                 db.endTransaction()
+                transactionOpen = false
                 return@withContext result
             } catch (error: SQLiteException) {
                 failure = error
@@ -556,7 +606,7 @@ class NexusDatabase internal constructor(
 
     internal companion object {
         const val DATABASE_NAME = "nexus-storage.db"
-        const val DATABASE_VERSION = 5
+        const val DATABASE_VERSION = 6
         const val TABLE_STORAGE_SOURCES = "storage_sources"
         const val TABLE_INDEX_SOURCE_RUNTIME = "index_source_runtime"
         const val TABLE_INDEX_SESSIONS = "index_sessions"
@@ -1320,7 +1370,6 @@ class NexusDatabase internal constructor(
             BEGIN SELECT RAISE(ABORT, 'access snapshots are append-only'); END
             """,
         )
-    }
 
         val SCHEMA5_DDL_STATEMENTS = listOf(
             "ALTER TABLE index_sessions ADD COLUMN reconciliation_proof_id TEXT",
@@ -2303,6 +2352,7 @@ AND NOT EXISTS (
         val failureReason: String?,
         val completedAt: Long?,
     )
+    }
 }
 
 internal fun databaseNowMs(db: SQLiteDatabase): Long = db.rawQuery(

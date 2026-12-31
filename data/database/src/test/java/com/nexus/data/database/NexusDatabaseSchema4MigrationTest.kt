@@ -59,7 +59,7 @@ class NexusDatabaseSchema4MigrationTest {
         )
         val database = NexusDatabase(context, TEST_DATABASE)
         database.read { db ->
-            assertEquals(5, db.version)
+            assertEquals(6, db.version)
             val session = querySession(db, "legacy-session")
             assertTrue(session.moveToFirst())
             assertEquals(IndexSessionState.NEEDS_REVALIDATION.name, session.getString(0))
@@ -141,7 +141,7 @@ class NexusDatabaseSchema4MigrationTest {
         )
         val database = NexusDatabase(context, TEST_DATABASE)
         database.read { db ->
-            assertEquals(5, db.version)
+            assertEquals(6, db.version)
             assertEquals(
                 IndexSessionState.NEEDS_REVALIDATION.name,
                 querySessionState(db, "session-one").use { it.moveToFirst(); it.getString(0) },
@@ -221,7 +221,7 @@ class NexusDatabaseSchema4MigrationTest {
         val database = NexusDatabase(context, TEST_DATABASE)
         try {
             database.read { db ->
-                assertEquals(5, db.version)
+                assertEquals(6, db.version)
                 assertEquals(1, count(db, "unrelated_records"))
                 assertEquals(
                     1,

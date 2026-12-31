@@ -38,7 +38,7 @@ class NexusDatabaseSchema5RemediationMigrationTest {
         createSchema4Database(pointerRevision = 1L, populated = true)
         val database = NexusDatabase(context, TEST_DATABASE)
         database.read { db ->
-            assertEquals(5, db.version)
+            assertEquals(6, db.version)
             assertEquals(
                 "LEGACY_UNVERIFIED",
                 db.rawQuery(
@@ -141,7 +141,7 @@ class NexusDatabaseSchema5RemediationMigrationTest {
         }
         val database = NexusDatabase(context, TEST_DATABASE)
         database.read { db ->
-            assertEquals(5, db.version)
+            assertEquals(6, db.version)
             assertTrue(hasColumn(db, "index_sessions", "reconciliation_proof_id"))
             assertTrue(
                 db.rawQuery(
@@ -151,6 +151,135 @@ class NexusDatabaseSchema5RemediationMigrationTest {
                 ).use { cursor -> cursor.moveToFirst() },
             )
         }
+        runBlocking { database.close() }
+    }
+
+    @Test
+    fun schema6UpgradeRepairsMissingAndIncorrectObjects() = runBlocking {
+        createSchema4Database(pointerRevision = 1L, populated = false)
+        SQLiteDatabase.openOrCreateDatabase(context.getDatabasePath(TEST_DATABASE), null).use { db ->
+            db.execSQL("DROP INDEX index_page_attempts_committed_coordinates")
+            db.execSQL("DROP TRIGGER index_sessions_identity_immutable")
+            db.execSQL(
+                "CREATE TRIGGER index_sessions_identity_immutable BEFORE UPDATE ON index_sessions " +
+                    "WHEN 0 BEGIN SELECT 1; END",
+            )
+            db.execSQL(
+                "CREATE VIEW index_reconciliation_eligibility_round2 AS " +
+                    "SELECT 1 AS session_id, 1 AS generation",
+            )
+            db.setVersion(5)
+        }
+        val database = NexusDatabase(context, TEST_DATABASE)
+        database.read { db ->
+            assertEquals(6, db.version)
+            assertTrue(
+                db.rawQuery(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'index' " +
+                        "AND name = 'index_page_attempts_committed_coordinates'",
+                    null,
+                ).use { cursor -> cursor.moveToFirst() },
+            )
+            assertEquals(
+                0,
+                db.rawQuery("SELECT COUNT(*) FROM index_reconciliation_eligibility_round2", null).use { cursor ->
+                    check(cursor.moveToFirst())
+                    cursor.getInt(0)
+                },
+            )
+        }
+        val identityError = runCatching {
+            database.writeImmediate { db ->
+                db.execSQL("UPDATE index_sessions SET provider_id = 'changed' WHERE session_id = 'legacy-session'")
+            }
+        }.exceptionOrNull()
+        assertTrue(identityError is SQLiteException)
+        runBlocking { database.close() }
+    }
+
+    @Test
+    fun partiallyAppliedSchema6ColumnIsRejectedWithoutAdvancingVersion() {
+        createSchema4Database(pointerRevision = 1L, populated = false)
+        SQLiteDatabase.openOrCreateDatabase(context.getDatabasePath(TEST_DATABASE), null).use { db ->
+            db.execSQL("ALTER TABLE index_sessions ADD COLUMN scope_initialization TEXT")
+            db.setVersion(5)
+        }
+        val error = runCatching {
+            val database = NexusDatabase(context, TEST_DATABASE)
+            runBlocking { database.read { } }
+        }.exceptionOrNull()
+        assertTrue(error is SQLiteException)
+        SQLiteDatabase.openOrCreateDatabase(context.getDatabasePath(TEST_DATABASE), null).use { db ->
+            assertEquals(5, db.version)
+            assertFalse(hasColumn(db, "index_reconciliation_runs", "evidence_state"))
+        }
+    }
+
+    @Test
+    fun inconsistentSchema5OwnershipRollsBackWholeUpgrade() {
+        createSchema4Database(pointerRevision = 1L, populated = false)
+        SQLiteDatabase.openOrCreateDatabase(context.getDatabasePath(TEST_DATABASE), null).use { db ->
+            db.execSQL(
+                "UPDATE index_source_runtime SET active_session_id = 'missing-session' " +
+                    "WHERE provider_id = 'media-store' AND source_id = 'source'",
+            )
+            db.setVersion(5)
+        }
+        val error = runCatching {
+            val database = NexusDatabase(context, TEST_DATABASE)
+            runBlocking { database.read { } }
+        }.exceptionOrNull()
+        assertTrue(error is SQLiteException)
+        SQLiteDatabase.openOrCreateDatabase(context.getDatabasePath(TEST_DATABASE), null).use { db ->
+            assertEquals(5, db.version)
+            assertFalse(hasColumn(db, "index_sessions", "scope_initialization"))
+        }
+    }
+
+    @Test
+    fun populatedLegacyProofIsPreservedButCannotAuthorizeReplay() = runBlocking {
+        createSchema4Database(pointerRevision = 1L, populated = true)
+        SQLiteDatabase.openOrCreateDatabase(context.getDatabasePath(TEST_DATABASE), null).use { db ->
+            NexusDatabase.SCHEMA5_DDL_STATEMENTS.forEach(db::execSQL)
+            db.execSQL(
+                "INSERT INTO index_reconciliation_runs (" +
+                    "proof_id, session_id, generation, proof_version, original_session_fencing_token, " +
+                    "original_owner_id, terminal_session_fencing_token, terminal_runtime_fencing_token, " +
+                    "access_revision, root_directory_key, requested_scope, result, created_at_epoch_millis) " +
+                    "VALUES ('legacy-proof', 'legacy-session', 1, 1, 1, 'legacy-owner', 3, 3, 1, ?, " +
+                    "'UNKNOWN', 'COMPLETED', 1)",
+                arrayOf(root.directoryKey),
+            )
+            db.execSQL(
+                "UPDATE index_sessions SET reconciliation_proof_id = 'legacy-proof' " +
+                    "WHERE session_id = 'legacy-session'",
+            )
+            db.setVersion(5)
+        }
+        val database = NexusDatabase(context, TEST_DATABASE)
+        database.read { db ->
+            assertEquals(6, db.version)
+            assertEquals(
+                "LEGACY_UNVERIFIED",
+                db.rawQuery(
+                    "SELECT evidence_state FROM index_reconciliation_runs WHERE proof_id = 'legacy-proof'",
+                    null,
+                ).use { cursor -> check(cursor.moveToFirst()); cursor.getString(0) },
+            )
+            assertEquals(
+                "LEGACY_UNVERIFIED",
+                db.rawQuery(
+                    "SELECT reconciliation_result FROM index_sessions WHERE session_id = 'legacy-session'",
+                    null,
+                ).use { cursor -> check(cursor.moveToFirst()); cursor.getString(0) },
+            )
+            assertEquals(1, count(db, "index_page_commits", null))
+            assertEquals(1, count(db, "index_directory_work", "reconciliation_eligible = 0"))
+        }
+        val result = SqliteFileIndexStore(database).completeSession(
+            CompleteIndexSessionRequest("legacy-session", 1L),
+        )
+        assertFalse(result.reconciled)
         runBlocking { database.close() }
     }
 
