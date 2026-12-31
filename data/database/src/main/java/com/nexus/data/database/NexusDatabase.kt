@@ -290,9 +290,12 @@ class NexusDatabase internal constructor(
                         .find(trimmed)
                     val create = Regex("^CREATE TABLE (?:IF NOT EXISTS )?([A-Za-z0-9_]+)")
                         .find(trimmed)
+                    val view = Regex("^CREATE VIEW (?:IF NOT EXISTS )?([A-Za-z0-9_]+)")
+                        .find(trimmed)
                     when {
                         alter != null && hasColumn(db, alter.groupValues[1], alter.groupValues[2]) -> Unit
                         create != null && tableExists(db, create.groupValues[1]) -> Unit
+                        view != null && objectExists(db, "view", view.groupValues[1]) -> Unit
                         else -> db.execSQL(statement)
                     }
                 }
@@ -313,10 +316,13 @@ class NexusDatabase internal constructor(
                     .find(trimmed)
                 val create = Regex("^CREATE TABLE (?:IF NOT EXISTS )?([A-Za-z0-9_]+)")
                     .find(trimmed)
+                val view = Regex("^CREATE VIEW (?:IF NOT EXISTS )?([A-Za-z0-9_]+)")
+                    .find(trimmed)
                 if (alter != null && !hasColumn(db, alter.groupValues[1], alter.groupValues[2])) {
                     return true
                 }
                 if (create != null && !tableExists(db, create.groupValues[1])) return true
+                if (view != null && !objectExists(db, "view", view.groupValues[1])) return true
             }
             SCHEMA5_TRIGGER_STATEMENTS.forEach { statement ->
                 val name = Regex("^CREATE TRIGGER ([A-Za-z_][A-Za-z0-9_]*)")
@@ -1361,6 +1367,200 @@ class NexusDatabase internal constructor(
                 created_at_epoch_millis INTEGER NOT NULL
             )
             """,
+            """
+CREATE VIEW IF NOT EXISTS index_reconciliation_valid_work_round2 AS
+SELECT w.session_id, w.generation, w.work_id
+FROM index_directory_work w
+JOIN index_sessions s ON s.session_id = w.session_id AND s.generation = w.generation
+JOIN index_session_roots r ON r.session_id = w.session_id AND r.generation = w.generation
+JOIN index_session_access p ON p.session_id = w.session_id AND p.generation = w.generation
+JOIN index_session_access_snapshots snap ON snap.session_id = p.session_id
+    AND snap.generation = p.generation AND snap.access_revision = p.access_revision
+WHERE w.required_traversal = 1 AND s.state = 'RUNNING'
+AND p.access_revision = (SELECT MAX(latest.access_revision) FROM index_session_access_snapshots latest
+    WHERE latest.session_id = p.session_id AND latest.generation = p.generation)
+AND snap.access_state = 'ACCESSIBLE' AND snap.coverage_granted = 1
+AND snap.coverage_root_directory_key = r.root_directory_key
+AND snap.coverage_requested_scope = r.requested_access_scope
+AND r.requested_access_scope = s.access_scope
+AND w.execution_state = 'COMPLETED' AND w.terminal_outcome = 'COMPLETED'
+AND w.terminal_enumeration_id = w.enumeration_id
+AND w.terminal_page_index = w.last_committed_page_index AND w.terminal_page_index >= 0
+AND w.consistency_class = 'SNAPSHOT_GUARANTEED' AND w.reconciliation_eligible = 1
+AND w.scope_proven = 1 AND w.resource_limit_stop = 0 AND w.failure_fatal = 0
+AND w.access_block_reason = 'NONE' AND w.access_revision = p.access_revision
+AND w.provider_id = s.provider_id AND w.source_id = s.source_id
+AND w.directory_key = r.root_directory_key AND w.root_directory_key = r.root_directory_key
+AND w.directory_identity_kind = r.root_identity_kind
+AND w.provider_directory_id IS r.provider_directory_id AND w.volume_id IS r.volume_id
+AND w.directory_schema_version = r.directory_schema_version
+AND EXISTS (
+    SELECT 1 FROM index_page_commits terminal
+    WHERE terminal.session_id = w.session_id AND terminal.generation = w.generation
+    AND terminal.work_id = w.work_id AND terminal.enumeration_id = w.enumeration_id
+    AND terminal.page_index = w.terminal_page_index AND terminal.next_page_token IS NULL)
+AND (SELECT COUNT(*) FROM index_page_commits c
+    WHERE c.session_id = w.session_id AND c.generation = w.generation
+    AND c.work_id = w.work_id AND c.enumeration_id = w.enumeration_id) = w.terminal_page_index + 1
+AND EXISTS (
+    SELECT 1 FROM index_page_commits first_page
+    WHERE first_page.session_id = w.session_id AND first_page.generation = w.generation
+    AND first_page.work_id = w.work_id AND first_page.enumeration_id = w.enumeration_id
+    AND first_page.page_index = 0)
+AND NOT EXISTS (
+    SELECT 1 FROM index_page_commits c
+    LEFT JOIN index_page_attempts a ON a.attempt_id = c.attempt_id
+    WHERE c.session_id = w.session_id AND c.generation = w.generation
+    AND c.work_id = w.work_id AND c.enumeration_id = w.enumeration_id AND (
+        c.directory_key IS NOT w.directory_key OR
+        c.canonical_serialization_version IS NOT 2 OR
+        a.attempt_id IS NULL OR a.state IS NOT 'COMMITTED' OR
+        a.canonical_serialization_version IS NOT 2 OR
+        a.session_id IS NOT c.session_id OR a.generation IS NOT c.generation OR
+        a.work_id IS NOT c.work_id OR a.directory_key IS NOT c.directory_key OR
+        a.enumeration_id IS NOT c.enumeration_id OR a.page_index IS NOT c.page_index OR
+        a.input_token IS NOT c.input_token OR c.input_token IS NOT c.page_token OR
+        a.input_token_version IS NOT c.token_version OR a.page_size IS NOT c.page_size OR
+        a.payload_hash IS NOT c.payload_hash OR
+        a.canonical_serialization_version IS NOT c.canonical_serialization_version OR
+        a.session_fencing_token IS NOT c.session_fencing_token OR
+        a.claim_fencing_token IS NOT c.claim_fencing_token OR
+        a.access_revision IS NOT c.access_revision OR
+        c.directory_identity_kind IS NOT w.directory_identity_kind OR
+        c.provider_directory_id IS NOT w.provider_directory_id OR
+        c.volume_id IS NOT w.volume_id OR c.directory_schema_version IS NOT w.directory_schema_version OR
+        a.directory_identity_kind IS NOT c.directory_identity_kind OR
+        a.provider_directory_id IS NOT c.provider_directory_id OR
+        a.volume_id IS NOT c.volume_id OR a.directory_schema_version IS NOT c.directory_schema_version OR
+        c.access_revision IS NOT w.access_revision OR c.session_fencing_token IS NOT s.fencing_token OR
+        c.session_fencing_token IS NULL OR c.claim_fencing_token IS NULL OR c.access_revision IS NULL OR
+        c.session_fencing_token <= 0 OR c.claim_fencing_token <= 0 OR c.access_revision <= 0 OR
+        c.token_version <= 0 OR c.page_size <= 0))
+AND NOT EXISTS (
+    SELECT 1 FROM index_page_commits c
+    WHERE c.session_id = w.session_id AND c.generation = w.generation
+    AND c.work_id = w.work_id AND c.enumeration_id = w.enumeration_id AND (
+        c.page_index < 0 OR
+        (c.page_index = 0 AND c.page_token IS NOT NULL) OR
+        (c.page_index > 0 AND (
+            c.page_token IS NULL OR NOT EXISTS (
+                SELECT 1 FROM index_page_commits prev
+                WHERE prev.session_id = c.session_id AND prev.generation = c.generation
+                AND prev.work_id = c.work_id AND prev.enumeration_id = c.enumeration_id
+                AND prev.page_index = c.page_index - 1
+                AND prev.next_page_token IS NOT NULL AND prev.next_page_token IS c.page_token))) OR
+        (c.page_index = w.terminal_page_index AND c.next_page_token IS NOT NULL) OR
+        c.token_version IS NOT (
+            SELECT first_page.token_version FROM index_page_commits first_page
+            WHERE first_page.session_id = w.session_id AND first_page.generation = w.generation
+            AND first_page.work_id = w.work_id AND first_page.enumeration_id = w.enumeration_id
+            AND first_page.page_index = 0) OR
+        c.page_size IS NOT (
+            SELECT first_page.page_size FROM index_page_commits first_page
+            WHERE first_page.session_id = w.session_id AND first_page.generation = w.generation
+            AND first_page.work_id = w.work_id AND first_page.enumeration_id = w.enumeration_id
+            AND first_page.page_index = 0)))
+            """,
+            """
+CREATE VIEW IF NOT EXISTS index_reconciliation_eligibility_round2 AS
+SELECT s.session_id, s.generation
+FROM index_sessions s
+JOIN index_session_roots r ON r.session_id = s.session_id AND r.generation = s.generation
+JOIN index_session_access p ON p.session_id = s.session_id AND p.generation = s.generation
+JOIN index_session_access_snapshots snap ON snap.session_id = p.session_id
+    AND snap.generation = p.generation AND snap.access_revision = p.access_revision
+WHERE s.state = 'RUNNING'
+AND p.access_revision = (SELECT MAX(latest.access_revision) FROM index_session_access_snapshots latest
+    WHERE latest.session_id = p.session_id AND latest.generation = p.generation)
+AND snap.access_state = 'ACCESSIBLE' AND snap.coverage_granted = 1
+AND snap.coverage_root_directory_key = r.root_directory_key
+AND snap.coverage_requested_scope = r.requested_access_scope
+AND r.requested_access_scope = s.access_scope
+AND EXISTS (
+    SELECT 1 FROM index_directory_work root_work
+    JOIN index_reconciliation_valid_work_round2 valid ON valid.work_id = root_work.work_id
+        AND valid.session_id = root_work.session_id AND valid.generation = root_work.generation
+    WHERE root_work.session_id = s.session_id AND root_work.generation = s.generation
+    AND root_work.required_traversal = 1 AND root_work.directory_key = r.root_directory_key)
+AND NOT EXISTS (
+    SELECT 1 FROM index_directory_work w
+    WHERE w.session_id = s.session_id AND w.generation = s.generation AND w.required_traversal = 1
+    AND NOT EXISTS (
+        SELECT 1 FROM index_reconciliation_valid_work_round2 valid
+        WHERE valid.work_id = w.work_id AND valid.session_id = w.session_id AND valid.generation = w.generation))
+AND NOT EXISTS (
+    SELECT 1 FROM index_page_attempts a
+    WHERE a.session_id = s.session_id AND a.generation = s.generation
+    AND a.state NOT IN ('COMMITTED', 'SUPERSEDED'))
+AND NOT EXISTS (
+    SELECT 1 FROM index_identity_conflicts c
+    WHERE c.session_id = s.session_id AND c.generation = s.generation AND c.state = 'OPEN' AND (
+        (c.provider_id = s.provider_id AND c.source_id = s.source_id) OR
+        (c.incoming_provider_id = s.provider_id AND c.incoming_source_id = s.source_id)))
+AND NOT EXISTS (
+    SELECT 1 FROM directory_index_states d
+    LEFT JOIN index_directory_work w ON w.session_id = d.session_id AND w.generation = d.generation
+        AND w.directory_key = d.directory_key
+    WHERE d.session_id = s.session_id AND d.generation = s.generation AND (
+        w.work_id IS NULL OR w.required_traversal IS NOT 1 OR
+        d.state IS NOT 'FULLY_SCANNED' OR d.enumeration_quality IS NOT 'COMPLETE_FLOW'))
+AND (SELECT COUNT(*) FROM directory_index_states d
+    WHERE d.session_id = s.session_id AND d.generation = s.generation) =
+    (SELECT COUNT(*) FROM index_directory_work w
+    WHERE w.session_id = s.session_id AND w.generation = s.generation AND w.required_traversal = 1)
+AND NOT EXISTS (
+    SELECT 1 FROM index_directory_discoveries d
+    WHERE d.session_id = s.session_id AND d.generation = s.generation AND (
+        d.parent_work_id IS NULL OR d.child_work_id IS NULL OR
+        d.parent_directory_key IS NULL OR d.child_directory_key IS NULL OR
+        NOT EXISTS (
+            SELECT 1 FROM index_directory_edge_events e
+            WHERE e.discovery_id = d.discovery_id AND e.session_id = d.session_id
+            AND e.generation = d.generation AND e.coverage_reducing = 0
+            AND e.disposition IN ('RESOLVED', 'RETRY_SUCCEEDED')
+            AND e.event_ordinal = (
+                SELECT MAX(latest.event_ordinal) FROM index_directory_edge_events latest
+                WHERE latest.discovery_id = d.discovery_id AND latest.session_id = d.session_id
+                AND latest.generation = d.generation)) OR
+        NOT EXISTS (
+            SELECT 1 FROM index_directory_work parent
+            JOIN index_directory_work child ON child.work_id = d.child_work_id
+                AND child.session_id = d.session_id AND child.generation = d.generation
+            WHERE parent.work_id = d.parent_work_id AND parent.session_id = d.session_id
+            AND parent.generation = d.generation AND parent.directory_key = d.parent_directory_key
+            AND child.directory_key = d.child_directory_key
+            AND parent.provider_id = s.provider_id AND parent.source_id = s.source_id
+            AND child.provider_id = s.provider_id AND child.source_id = s.source_id
+            AND parent.required_traversal = 1 AND child.required_traversal = 1
+            AND parent.scope_proven = 1 AND child.scope_proven = 1
+            AND parent.root_directory_key = r.root_directory_key
+            AND child.root_directory_key = r.root_directory_key
+            AND EXISTS (
+                SELECT 1 FROM index_reconciliation_valid_work_round2 valid_parent
+                WHERE valid_parent.work_id = parent.work_id AND valid_parent.session_id = parent.session_id
+                AND valid_parent.generation = parent.generation)
+            AND EXISTS (
+                SELECT 1 FROM index_reconciliation_valid_work_round2 valid_child
+                WHERE valid_child.work_id = child.work_id AND valid_child.session_id = child.session_id
+                AND valid_child.generation = child.generation))))
+AND NOT EXISTS (
+    SELECT 1 FROM (
+        SELECT session_id, generation, discovery_ordinal FROM index_directory_discoveries
+        GROUP BY session_id, generation, discovery_ordinal HAVING COUNT(*) > 1))
+AND NOT EXISTS (
+    SELECT 1 FROM (
+        SELECT session_id, generation, discovery_id, event_ordinal FROM index_directory_edge_events
+        GROUP BY session_id, generation, discovery_id, event_ordinal HAVING COUNT(*) > 1))
+AND NOT EXISTS (
+    SELECT 1 FROM (
+        SELECT discovery_id, event_key FROM index_directory_edge_events
+        GROUP BY discovery_id, event_key HAVING COUNT(*) > 1))
+AND NOT EXISTS (
+    SELECT 1 FROM index_directory_edge_events e
+    LEFT JOIN index_directory_discoveries d ON d.discovery_id = e.discovery_id
+        AND d.session_id = e.session_id AND d.generation = e.generation
+    WHERE d.discovery_id IS NULL)
+            """,
         )
 
         val SCHEMA5_TRIGGER_STATEMENTS = listOf(
@@ -1883,6 +2083,14 @@ class NexusDatabase internal constructor(
             BEGIN SELECT RAISE(ABORT, 'reconciliation proof insert conflict'); END
             """,
             """
+            CREATE TRIGGER index_reconciliation_runs_strict_evidence_guard
+            BEFORE INSERT ON index_reconciliation_runs
+            WHEN NOT EXISTS (
+                SELECT 1 FROM index_reconciliation_eligibility_round2 eligible
+                WHERE eligible.session_id = NEW.session_id AND eligible.generation = NEW.generation)
+            BEGIN SELECT RAISE(ABORT, 'reconciliation evidence is incomplete'); END
+            """,
+            """
             CREATE TRIGGER index_reconciliation_runs_insert_guard
             BEFORE INSERT ON index_reconciliation_runs
             WHEN NEW.proof_version != 1 OR NEW.result != 'COMPLETED' OR
@@ -1926,6 +2134,14 @@ class NexusDatabase internal constructor(
             CREATE TRIGGER index_reconciliation_runs_immutable_delete
             BEFORE DELETE ON index_reconciliation_runs
             BEGIN SELECT RAISE(ABORT, 'reconciliation proofs are append-only'); END
+            """,
+            """
+            CREATE TRIGGER index_sessions_reconciliation_completion_evidence_guard
+            BEFORE UPDATE OF state, reconciliation_proof_id ON index_sessions
+            WHEN NEW.state = 'COMPLETED' AND NEW.reconciliation_proof_id IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM index_reconciliation_eligibility_round2 eligible
+                WHERE eligible.session_id = OLD.session_id AND eligible.generation = OLD.generation)
+            BEGIN SELECT RAISE(ABORT, 'reconciliation evidence is incomplete'); END
             """,
             """
             CREATE TRIGGER index_sessions_reconciliation_proof_update_guard

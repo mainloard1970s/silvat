@@ -1487,6 +1487,91 @@ class SqliteSchema4FileIndexStoreTest {
     }
 
     @Test
+    fun rawSqlCannotForgeReconciliationProofWithoutEligibleEvidence() = runBlocking {
+        val session = startSession()
+        val ownership = session.ownership!!
+        expectThrows(SQLiteException::class.java) {
+            database.writeImmediate { db ->
+                db.execSQL(
+                    "INSERT INTO index_reconciliation_runs (" +
+                        "proof_id, session_id, generation, proof_version, original_session_fencing_token, " +
+                        "original_owner_id, terminal_session_fencing_token, terminal_runtime_fencing_token, " +
+                        "access_revision, root_directory_key, requested_scope, result, created_at_epoch_millis) " +
+                        "VALUES ('forged-proof', ?, ?, 1, ?, ?, ?, ?, 1, ?, ?, 'COMPLETED', 1)",
+                    arrayOf(
+                        session.sessionId,
+                        session.generation.toString(),
+                        ownership.fencingToken.toString(),
+                        ownership.ownerId!!,
+                        (ownership.fencingToken + 1).toString(),
+                        (ownership.fencingToken + 1).toString(),
+                        root.directoryKey,
+                        session.accessScope.name,
+                    ),
+                )
+            }
+        }
+        assertEquals(0, count("index_reconciliation_runs"))
+    }
+
+    @Test
+    fun rawSqlCannotCompleteAfterEvidenceBecomesIneligible() = runBlocking {
+        val session = startSession()
+        store.commitPage(commit(session, commitId = "eligible-raw-proof"))
+        store.completeDirectory(
+            DirectoryCompletion(
+                sessionId = session.sessionId,
+                generation = session.generation,
+                directory = root,
+                pageIndex = 0,
+                enumerationQuality = DirectoryEnumerationQuality.COMPLETE_FLOW,
+                ownership = completionWrite(session),
+                consistencyClass = "SNAPSHOT_GUARANTEED",
+                reconciliationEligible = true,
+            ),
+        )
+        val ownership = session.ownership!!
+        expectThrows(SQLiteException::class.java) {
+            database.writeImmediate { db ->
+                db.execSQL(
+                    "INSERT INTO index_reconciliation_runs (" +
+                        "proof_id, session_id, generation, proof_version, original_session_fencing_token, " +
+                        "original_owner_id, terminal_session_fencing_token, terminal_runtime_fencing_token, " +
+                        "access_revision, root_directory_key, requested_scope, result, created_at_epoch_millis) " +
+                        "VALUES ('raw-proof', ?, ?, 1, ?, ?, ?, ?, 1, ?, ?, 'COMPLETED', 1)",
+                    arrayOf(
+                        session.sessionId,
+                        session.generation.toString(),
+                        ownership.fencingToken.toString(),
+                        ownership.ownerId!!,
+                        (ownership.fencingToken + 1).toString(),
+                        (ownership.fencingToken + 1).toString(),
+                        root.directoryKey,
+                        session.accessScope.name,
+                    ),
+                )
+                db.execSQL(
+                    "INSERT INTO index_identity_conflicts (" +
+                        "conflict_id, session_id, generation, provider_id, source_id, reason, state, " +
+                        "created_at_epoch_millis) VALUES ('raw-open-conflict', ?, ?, ?, ?, " +
+                        "'LOCATION_COLLISION', 'OPEN', 1)",
+                    arrayOf(session.sessionId, session.generation.toString(), PROVIDER, SOURCE),
+                )
+                db.execSQL(
+                    "UPDATE index_sessions SET state = 'COMPLETED', fencing_token = ?, " +
+                        "owner_id = NULL, lease_expires_at_epoch_millis = NULL, " +
+                        "reconciliation_result = 'COMPLETED', reconciliation_proof_id = 'raw-proof' " +
+                        "WHERE session_id = ?",
+                    arrayOf((ownership.fencingToken + 1).toString(), session.sessionId),
+                )
+            }
+        }
+        assertEquals(0, count("index_reconciliation_runs"))
+        assertEquals(0, count("index_identity_conflicts"))
+        assertEquals(IndexSessionState.RUNNING, store.findSession(session.sessionId)!!.state)
+    }
+
+    @Test
     fun rawSqlCannotClassifyStaleWithoutReconciliationProof() = runBlocking {
         val session = startSession()
         store.commitPage(commit(session, observations = listOf(observation("protected"))))
