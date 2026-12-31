@@ -1,0 +1,16 @@
+// Shared Android configuration for all NEXUS modules.
+// Module build scripts apply this file and declare only their namespace and dependencies.
+android {
+    compileSdk = 37
+    compileSdkMinor = 2
+    buildToolsVersion = "37.0.0"
+
+    defaultConfig {
+        minSdk = 26
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+}
