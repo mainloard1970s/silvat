@@ -32,10 +32,11 @@ class NexusDatabase internal constructor(
             db.execSQL(CREATE_STORAGE_SOURCES_INDEX)
             createIndexSchema(db)
             createSchema4(db)
+            createSchema5(db)
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-            if (newVersion !in 2..4) {
+            if (newVersion !in 2..5) {
                 throw SQLiteException("Unsupported database upgrade: $oldVersion->$newVersion")
             }
             var version = oldVersion
@@ -51,6 +52,10 @@ class NexusDatabase internal constructor(
             if (version == 3 && newVersion >= 4) {
                 migrate3To4(db)
                 version = 4
+            }
+            if (version == 4 && newVersion >= 5) {
+                migrate4To5(db)
+                version = 5
             }
             if (version != newVersion) {
                 throw SQLiteException("Unsupported database upgrade: $oldVersion->$newVersion")
@@ -75,6 +80,10 @@ class NexusDatabase internal constructor(
             createSchema4(db)
         }
 
+        private fun migrate4To5(db: SQLiteDatabase) {
+            createSchema5(db)
+        }
+
         private fun createIndexSchema(db: SQLiteDatabase) {
             INDEX_SCHEMA_STATEMENTS.forEach(db::execSQL)
         }
@@ -84,6 +93,10 @@ class NexusDatabase internal constructor(
             SCHEMA4_DDL_STATEMENTS.forEach(db::execSQL)
             recoverLegacyRunningSessions(db)
             SCHEMA4_TRIGGER_STATEMENTS.forEach(db::execSQL)
+        }
+
+        private fun createSchema5(db: SQLiteDatabase) {
+            SCHEMA5_TRIGGER_STATEMENTS.forEach(db::execSQL)
         }
     }
 
@@ -98,10 +111,11 @@ class NexusDatabase internal constructor(
         var busyRetries = 0
         while (true) {
             currentCoroutineContext().ensureActive()
-            val db = helper.writableDatabase
+            var db: SQLiteDatabase? = null
             var begun = false
             var retry = false
             try {
+                db = helper.writableDatabase
                 db.beginTransactionNonExclusive()
                 begun = true
                 val result = block(db)
@@ -116,7 +130,7 @@ class NexusDatabase internal constructor(
                     throw error
                 }
             } finally {
-                if (begun) db.endTransaction()
+                if (begun) db?.endTransaction()
             }
             if (retry) delay(BUSY_RETRY_DELAY_MILLIS)
         }
@@ -252,7 +266,7 @@ class NexusDatabase internal constructor(
 
     internal companion object {
         const val DATABASE_NAME = "nexus-storage.db"
-        const val DATABASE_VERSION = 4
+        const val DATABASE_VERSION = 5
         const val TABLE_STORAGE_SOURCES = "storage_sources"
         const val TABLE_INDEX_SOURCE_RUNTIME = "index_source_runtime"
         const val TABLE_INDEX_SESSIONS = "index_sessions"
@@ -1015,6 +1029,156 @@ class NexusDatabase internal constructor(
             """,
         )
     }
+
+        val SCHEMA5_TRIGGER_STATEMENTS = listOf(
+            """
+            CREATE TRIGGER index_session_access_insert_guard
+            BEFORE INSERT ON index_session_access
+            WHEN NEW.access_revision != 1 OR NOT EXISTS(
+                SELECT 1 FROM index_session_access_snapshots s
+                WHERE s.session_id = NEW.session_id
+                AND s.generation = NEW.generation
+                AND s.access_revision = NEW.access_revision
+            )
+            BEGIN SELECT RAISE(ABORT, 'invalid initial access pointer'); END
+            """,
+            """
+            CREATE TRIGGER index_session_access_pointer_update_guard
+            BEFORE UPDATE ON index_session_access
+            WHEN NEW.session_id IS NOT OLD.session_id OR
+                NEW.generation IS NOT OLD.generation OR
+                NEW.access_revision != (OLD.access_revision + 1) OR NOT EXISTS(
+                    SELECT 1 FROM index_session_access_snapshots s
+                    WHERE s.session_id = NEW.session_id
+                    AND s.generation = NEW.generation
+                    AND s.access_revision = NEW.access_revision
+                )
+            BEGIN SELECT RAISE(ABORT, 'invalid access pointer revision'); END
+            """,
+            """
+            CREATE TRIGGER index_session_access_snapshots_sequence_guard
+            BEFORE INSERT ON index_session_access_snapshots
+            WHEN NEW.access_revision != (
+                SELECT COALESCE(MAX(previous.access_revision), 0) + 1
+                FROM index_session_access_snapshots previous
+                WHERE previous.session_id = NEW.session_id
+                AND previous.generation = NEW.generation
+            )
+            BEGIN SELECT RAISE(ABORT, 'non-sequential access snapshot'); END
+            """,
+            """
+            CREATE TRIGGER index_session_access_snapshots_scope_guard
+            BEFORE INSERT ON index_session_access_snapshots
+            WHEN NOT EXISTS(
+                SELECT 1 FROM index_session_roots r
+                JOIN index_sessions s ON s.session_id = r.session_id AND s.generation = r.generation
+                WHERE r.session_id = NEW.session_id
+                AND r.generation = NEW.generation
+                AND NEW.coverage_root_directory_key IS r.root_directory_key
+                AND NEW.coverage_requested_scope = r.requested_access_scope
+                AND NEW.coverage_requested_scope = s.access_scope
+            )
+            BEGIN SELECT RAISE(ABORT, 'access snapshot exceeds requested scope'); END
+            """,
+            """
+            CREATE TRIGGER index_directory_work_scope_insert_guard
+            BEFORE INSERT ON index_directory_work
+            WHEN NEW.scope_proven = 1 AND NOT EXISTS(
+                SELECT 1 FROM index_session_roots r
+                JOIN index_sessions s ON s.session_id = r.session_id AND s.generation = r.generation
+                WHERE r.session_id = NEW.session_id
+                AND r.generation = NEW.generation
+                AND r.root_directory_key = NEW.directory_key
+                AND r.root_directory_key = NEW.root_directory_key
+                AND r.root_identity_kind = NEW.directory_identity_kind
+                AND r.provider_directory_id IS NEW.provider_directory_id
+                AND r.volume_id IS NEW.volume_id
+                AND s.provider_id = NEW.provider_id
+                AND s.source_id = NEW.source_id
+            )
+            BEGIN SELECT RAISE(ABORT, 'directory scope proof exceeds requested root'); END
+            """,
+            """
+            CREATE TRIGGER index_directory_work_scope_update_guard
+            BEFORE UPDATE OF scope_proven, directory_key, root_directory_key ON index_directory_work
+            WHEN NEW.scope_proven = 1 AND NOT EXISTS(
+                SELECT 1 FROM index_session_roots r
+                JOIN index_sessions s ON s.session_id = r.session_id AND s.generation = r.generation
+                WHERE r.session_id = NEW.session_id
+                AND r.generation = NEW.generation
+                AND r.root_directory_key = NEW.directory_key
+                AND r.root_directory_key = NEW.root_directory_key
+                AND r.root_identity_kind = NEW.directory_identity_kind
+                AND r.provider_directory_id IS NEW.provider_directory_id
+                AND r.volume_id IS NEW.volume_id
+                AND s.provider_id = NEW.provider_id
+                AND s.source_id = NEW.source_id
+            )
+            BEGIN SELECT RAISE(ABORT, 'directory scope proof exceeds requested root'); END
+            """,
+            """
+            CREATE TRIGGER index_identity_conflicts_insert_conflict_guard
+            BEFORE INSERT ON index_identity_conflicts
+            WHEN EXISTS(
+                SELECT 1 FROM index_identity_conflicts WHERE conflict_id = NEW.conflict_id
+            )
+            BEGIN SELECT RAISE(ABORT, 'identity conflict insert conflict'); END
+            """,
+            """
+            CREATE TRIGGER index_identity_conflicts_identity_immutable
+            BEFORE UPDATE ON index_identity_conflicts
+            WHEN OLD.conflict_id IS NOT NEW.conflict_id OR
+                OLD.session_id IS NOT NEW.session_id OR
+                OLD.generation IS NOT NEW.generation OR
+                OLD.observation_id IS NOT NEW.observation_id OR
+                OLD.existing_record_id IS NOT NEW.existing_record_id OR
+                OLD.provider_id IS NOT NEW.provider_id OR
+                OLD.source_id IS NOT NEW.source_id OR
+                OLD.incoming_provider_id IS NOT NEW.incoming_provider_id OR
+                OLD.incoming_source_id IS NOT NEW.incoming_source_id OR
+                OLD.incoming_identity_kind IS NOT NEW.incoming_identity_kind OR
+                OLD.incoming_identity_schema_version IS NOT NEW.incoming_identity_schema_version OR
+                OLD.incoming_provider_document_id IS NOT NEW.incoming_provider_document_id OR
+                OLD.incoming_volume_id IS NOT NEW.incoming_volume_id OR
+                OLD.incoming_location_observed_at_epoch_millis IS NOT
+                    NEW.incoming_location_observed_at_epoch_millis OR
+                OLD.incoming_locator_kind IS NOT NEW.incoming_locator_kind OR
+                OLD.incoming_locator_provider_document_id IS NOT
+                    NEW.incoming_locator_provider_document_id OR
+                OLD.incoming_locator_opaque_value IS NOT NEW.incoming_locator_opaque_value OR
+                OLD.reason IS NOT NEW.reason OR
+                OLD.created_at_epoch_millis IS NOT NEW.created_at_epoch_millis
+            BEGIN SELECT RAISE(ABORT, 'identity conflict identity is immutable'); END
+            """,
+            """
+            CREATE TRIGGER index_identity_conflicts_state_transition_guard
+            BEFORE UPDATE OF state ON index_identity_conflicts
+            WHEN (OLD.state = 'OPEN' AND NEW.state NOT IN ('OPEN', 'ACKNOWLEDGED')) OR
+                (OLD.state = 'ACKNOWLEDGED' AND NEW.state != 'ACKNOWLEDGED') OR
+                (OLD.state NOT IN ('OPEN', 'ACKNOWLEDGED'))
+            BEGIN SELECT RAISE(ABORT, 'illegal identity conflict state transition'); END
+            """,
+            """
+            CREATE TRIGGER index_identity_conflicts_immutable_delete
+            BEFORE DELETE ON index_identity_conflicts
+            BEGIN SELECT RAISE(ABORT, 'identity conflict history is append-only'); END
+            """,
+            """
+            CREATE TRIGGER index_observations_attempt_binding_guard
+            BEFORE INSERT ON index_observations
+            WHEN NEW.attempt_id IS NOT NULL AND NOT EXISTS(
+                SELECT 1 FROM index_page_attempts a
+                WHERE a.attempt_id = NEW.attempt_id
+                AND a.session_id = NEW.session_id
+                AND a.generation = NEW.generation
+                AND a.work_id = NEW.work_id
+                AND a.directory_key = NEW.directory_key
+                AND a.enumeration_id = NEW.enumeration_id
+                AND a.page_index = NEW.page_index
+            )
+            BEGIN SELECT RAISE(ABORT, 'observation attempt mismatch'); END
+            """,
+        )
 
     private data class LegacySession(
         val sessionId: String,

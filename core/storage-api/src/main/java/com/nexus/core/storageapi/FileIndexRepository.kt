@@ -187,6 +187,7 @@ data class IndexPageCommitResult(
     val inserted: Int,
     val updated: Int,
     val conflicts: Int,
+    val ownership: IndexWriteOwnership? = null,
 )
 
 data class IndexSessionCompletionResult(

@@ -13,6 +13,7 @@ import com.nexus.core.models.StorageSourceKind
 import com.nexus.core.storageapi.CancelIndexSessionRequest
 import com.nexus.core.storageapi.FileIndexException
 import com.nexus.core.storageapi.IndexPageCommit
+import com.nexus.core.storageapi.RefreshAccessSnapshotRequest
 import com.nexus.core.storageapi.ResumeIndexSessionRequest
 import com.nexus.core.storageapi.StartIndexSessionRequest
 import kotlinx.coroutines.runBlocking
@@ -58,7 +59,7 @@ class NexusDatabaseSchema4MigrationTest {
         )
         val database = NexusDatabase(context, TEST_DATABASE)
         database.read { db ->
-            assertEquals(4, db.version)
+            assertEquals(5, db.version)
             val session = querySession(db, "legacy-session")
             assertTrue(session.moveToFirst())
             assertEquals(IndexSessionState.NEEDS_REVALIDATION.name, session.getString(0))
@@ -140,7 +141,7 @@ class NexusDatabaseSchema4MigrationTest {
         )
         val database = NexusDatabase(context, TEST_DATABASE)
         database.read { db ->
-            assertEquals(4, db.version)
+            assertEquals(5, db.version)
             assertEquals(
                 IndexSessionState.NEEDS_REVALIDATION.name,
                 querySessionState(db, "session-one").use { it.moveToFirst(); it.getString(0) },
@@ -202,6 +203,56 @@ class NexusDatabaseSchema4MigrationTest {
                     null,
                 ).use { cursor -> cursor.moveToFirst(); cursor.getInt(0) },
             )
+        }
+    }
+
+    @Test
+    fun schemaFourDatabaseUpgradesToFiveWithoutLosingRows() = runBlocking {
+        SQLiteDatabase.openOrCreateDatabase(context.getDatabasePath(TEST_DATABASE), null).use { db ->
+            db.execSQL(NexusDatabase.CREATE_STORAGE_SOURCES_V2)
+            db.execSQL(NexusDatabase.CREATE_STORAGE_SOURCES_INDEX)
+            NexusDatabase.INDEX_SCHEMA_STATEMENTS.forEach(db::execSQL)
+            NexusDatabase.SCHEMA4_DDL_STATEMENTS.forEach(db::execSQL)
+            NexusDatabase.SCHEMA4_TRIGGER_STATEMENTS.forEach(db::execSQL)
+            db.execSQL("CREATE TABLE unrelated_records (id TEXT PRIMARY KEY)")
+            db.execSQL("INSERT INTO unrelated_records VALUES ('keep')")
+            db.setVersion(4)
+        }
+        val database = NexusDatabase(context, TEST_DATABASE)
+        try {
+            database.read { db ->
+                assertEquals(5, db.version)
+                assertEquals(1, count(db, "unrelated_records"))
+                assertEquals(
+                    1,
+                    db.rawQuery(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' " +
+                            "AND name = 'index_session_access_pointer_update_guard'",
+                        null,
+                    ).use { cursor -> cursor.moveToFirst(); cursor.getInt(0) },
+                )
+            }
+            val store = SqliteFileIndexStore(database)
+            val root = DirectoryIdentity.sourceRoot(PROVIDER, SOURCE, VOLUME)
+            val session = store.startSession(
+                StartIndexSessionRequest(PROVIDER, SOURCE, rootDirectory = root),
+            )
+            store.bootstrapAccessSnapshotForTest(
+                RefreshAccessSnapshotRequest(
+                    sessionId = session.sessionId,
+                    expectedOwnership = session.ownership!!,
+                    accessState = StorageSourceAccessState.ACCESSIBLE,
+                    coverageGranted = true,
+                    coverageRootDirectoryKey = root.directoryKey,
+                    coverageRequestedScope = session.accessScope,
+                ),
+            )
+            assertEquals(
+                1,
+                database.read { db -> count(db, "index_session_access_snapshots") },
+            )
+        } finally {
+            database.close()
         }
     }
 

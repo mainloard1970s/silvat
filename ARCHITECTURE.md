@@ -426,16 +426,23 @@ engines, and everything depends only on `core` modules. No module ever depends o
 - Session transitions and each page commit are transactional. Commits carry input and next tokens,
   directory identity, session generation, token version, and all schema versions. A stale generation,
   wrong source/directory, incompatible schema, or mismatched token is rejected rather than skipped.
-  Replaying an identical commit is idempotent; reusing a commit or observation ID with different
-  content creates a conflict.
+  Replaying an identical commit is idempotent only after current session, runtime, claim, attempt,
+  and access-revision ownership is revalidated; reusing a commit or observation ID with different
+  content creates a conflict. Canonical metadata-page serialization version 2 includes identity and
+  directory schema versions and observation/location timestamps; raw URIs remain excluded.
 
 ### Directory reconciliation guarantees
 
 - Directory registration and page commits are persistence primitives only; there is no scanner or
   traversal loop. `completeDirectory` records enumeration state but does not reconcile files.
-- `completeSession` reconciles only when every directory in that session is `FULLY_SCANNED` with
-  `COMPLETE_FLOW` quality. Partial, failed, cancelled, permission-limited, or mutation-risk sessions
-  do not reconcile. Provider mutation is represented as `MUTATION_RISK`/`NEEDS_REVALIDATION`.
+- `completeSession` reconciles only when every required work item is complete, scope-proven, and
+  backed by a valid terminal page chain with `SNAPSHOT_GUARANTEED` consistency, current access
+  evidence, and no unresolved discovery, attempt, or identity conflict. Partial, failed, cancelled,
+  permission-limited, offset-unverified, or mutation-risk sessions do not reconcile. Provider
+  mutation is represented as `MUTATION_DETECTED`/`NEEDS_REVALIDATION`.
+- Phase 3B.1a has no provider/root-membership proof for discovered children. Registration and
+  reconciliation therefore fail closed to the exact immutable session root; a sibling or other
+  non-root directory cannot become reconcilable by registration alone.
 - Reconciliation is set-based and generation-checked. Records observed anywhere in the current
   session are excluded, so a move between directories is not hidden by scan order. Other unseen
   records in fully enumerated directories become `STALE_CANDIDATE`, never `DELETED_CONFIRMED`, and
@@ -447,11 +454,17 @@ engines, and everything depends only on `core` modules. No module ever depends o
 
 ### Schema, coverage, and deferred work
 
-- Database schema version 3 adds `index_source_runtime`, `index_sessions`,
-  `directory_index_states`, `indexed_files`, `index_observations`, `index_page_commits`, and
-  `index_identity_conflicts`. Fresh databases, 1→2→3, and 2→3 migrations are supported. Migration
-  failure rolls back without deleting source descriptors or unrelated records. There are no
-  foreign-key cascades and no fingerprint table.
+- Database schema version 5 preserves the phase-3 index tables and adds the schema-4 queue,
+  attempt, ownership, root, and access-snapshot tables plus schema-5 integrity triggers. Fresh
+  databases and 1→2→3→4→5 migrations are supported. Migration failure rolls back without deleting
+  source descriptors or unrelated records. Legacy RUNNING sessions are recovered without fabricating
+  fencing tokens or completion evidence. There are no foreign-key cascades and no fingerprint table.
+- Access snapshots are immutable, sequential revisions with a compare-and-swap current pointer.
+  Provider-backed authorization inspection belongs to the provider integration layer and occurs
+  outside the SQLite write transaction. Android permission state can change after that inspection
+  and before the database commit; SQLite fencing cannot provide atomic proof of live Android
+  authorization. This time-of-check/time-of-use boundary is explicit, and requested root/scope is
+  immutable and cannot be expanded by an access refresh.
 - Coverage access scope is provider-neutral: `FULL`, `SELECTED`, `SINGLE_DOCUMENT`, `TREE_SUBTREE`,
   or `UNKNOWN`. It is supplied with the session, defaults to `UNKNOWN`, and is never inferred from
   returned files. Selected and limited scopes remain partial even when their known directories are

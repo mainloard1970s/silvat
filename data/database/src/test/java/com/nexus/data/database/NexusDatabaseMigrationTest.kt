@@ -39,11 +39,11 @@ class NexusDatabaseMigrationTest {
     }
 
     @Test
-    fun freshDatabaseIsVersionFourWithIndexTables() = runBlocking {
+    fun freshDatabaseIsVersionFiveWithIndexTables() = runBlocking {
         database = NexusDatabase(context, TEST_DATABASE)
 
         database.read { db ->
-            assertEquals(4, db.version)
+            assertEquals(5, db.version)
             assertTrue(tableExists(db, "indexed_files"))
             assertTrue(tableExists(db, "index_sessions"))
             assertTrue(tableExists(db, "directory_index_states"))
@@ -52,7 +52,7 @@ class NexusDatabaseMigrationTest {
     }
 
     @Test
-    fun versionOneMigratesThroughTwoToFourWithoutLosingRows() = runBlocking {
+    fun versionOneMigratesThroughTwoToFiveWithoutLosingRows() = runBlocking {
         createLegacyDatabase(1)
         database = NexusDatabase(context, TEST_DATABASE)
         val store = SqliteStorageSourceDescriptorStore(database)
@@ -62,14 +62,14 @@ class NexusDatabaseMigrationTest {
         assertFalse(restored.removalPending)
         assertEquals(2, restored.schemaVersion)
         database.read { db ->
-            assertEquals(4, db.version)
+            assertEquals(5, db.version)
             assertTrue(tableExists(db, "indexed_files"))
             assertEquals(1, count(db, "unrelated_records"))
         }
     }
 
     @Test
-    fun versionTwoMigratesToFourAndPreservesRemovalState() = runBlocking {
+    fun versionTwoMigratesToFiveAndPreservesRemovalState() = runBlocking {
         createLegacyDatabase(2)
         database = NexusDatabase(context, TEST_DATABASE)
         val store = SqliteStorageSourceDescriptorStore(database)
@@ -78,7 +78,7 @@ class NexusDatabaseMigrationTest {
         assertTrue(restored.removalPending)
         assertFalse(restored.enabled)
         database.read { db ->
-            assertEquals(4, db.version)
+            assertEquals(5, db.version)
             assertEquals(1, count(db, "unrelated_records"))
         }
     }

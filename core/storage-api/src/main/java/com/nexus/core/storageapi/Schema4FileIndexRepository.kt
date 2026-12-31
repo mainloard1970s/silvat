@@ -9,7 +9,8 @@ import com.nexus.core.models.StorageSourceAccessState
 
 const val DEFAULT_INDEX_LEASE_DURATION_MILLIS: Long = 60_000L
 const val DEFAULT_INDEX_PAGE_SIZE: Int = 100
-const val CANONICAL_METADATA_PAGE_SERIALIZATION_VERSION: Int = 1
+const val CANONICAL_METADATA_PAGE_SERIALIZATION_VERSION: Int = 2
+const val LEGACY_CANONICAL_METADATA_PAGE_SERIALIZATION_VERSION: Int = 1
 val CONSISTENCY_CLASSES = setOf(
     "SNAPSHOT_GUARANTEED",
     "OFFSET_UNVERIFIED",
@@ -121,6 +122,15 @@ data class StartNewGenerationFallbackRequest(
     val start: StartIndexSessionRequest,
 )
 
+data class AcknowledgeIndexConflictRequest(
+    val conflictId: String,
+    val ownership: IndexWriteOwnership,
+) {
+    init {
+        require(conflictId.isNotBlank())
+    }
+}
+
 interface Schema4FileIndexRepository {
     suspend fun refreshAccessSnapshot(request: RefreshAccessSnapshotRequest): IndexSession
 
@@ -131,6 +141,10 @@ interface Schema4FileIndexRepository {
     suspend fun receivePageAttempt(request: ReceivePageAttemptRequest): IndexPageAttempt
 
     suspend fun classifyDiscovery(request: ClassifyDiscoveryRequest): Unit
+
+    suspend fun acknowledgeIdentityConflict(
+        request: AcknowledgeIndexConflictRequest,
+    ): com.nexus.core.models.IndexIdentityConflict
 
     suspend fun startNewGenerationFallback(
         request: StartNewGenerationFallbackRequest,
